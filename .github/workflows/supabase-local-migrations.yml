@@ -1,0 +1,62 @@
+name: Supabase local migrations
+
+on:
+  pull_request:
+    paths:
+      - "supabase/**"
+      - "scripts/check-supabase-migration-versions.mjs"
+      - ".github/workflows/supabase-local-migrations.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "supabase/**"
+      - "scripts/check-supabase-migration-versions.mjs"
+      - ".github/workflows/supabase-local-migrations.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  local-migrations:
+    name: Apply migrations and run SQL assertions locally
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: 3.6.0
+
+      - name: Check migration versions
+        run: node scripts/check-supabase-migration-versions.mjs
+
+      - name: Initialize local Supabase config if absent
+        shell: bash
+        run: |
+          if [[ ! -f supabase/config.jsonc && ! -f supabase/config.json && ! -f supabase/config.toml ]]; then
+            supabase init
+          fi
+
+      - name: Start isolated local Supabase
+        run: supabase start
+
+      - name: Reset database and apply all migrations
+        run: supabase db reset
+
+      - name: Install PostgreSQL client
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends postgresql-client
+
+      - name: Run the guarded saga SQL test
+        shell: bash
+        run: |
+          PGOPTIONS="-c dataplus.local_sql_test=enabled" \
+            psql "postgresql://postgres:postgres@127.0.0.1:54322/postgres" \
+              --set ON_ERROR_STOP=1 \
+              --file supabase/tests/wireguard_peer_revocation_saga.test.sql
