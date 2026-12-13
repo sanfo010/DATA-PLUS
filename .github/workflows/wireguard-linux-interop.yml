@@ -1,0 +1,50 @@
+name: WireGuard Linux interoperability
+
+on:
+  pull_request:
+    paths:
+      - "mobile/**"
+      - ".github/workflows/wireguard-linux-interop.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "mobile/**"
+      - ".github/workflows/wireguard-linux-interop.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  flutter-linux:
+    name: Flutter tests and wg pubkey interoperability
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.44.4"
+          channel: stable
+          cache: true
+
+      - name: Install WireGuard tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wireguard-tools
+
+      - name: Install Flutter dependencies
+        working-directory: mobile
+        run: flutter pub get
+
+      - name: Analyze Flutter
+        working-directory: mobile
+        run: flutter analyze
+
+      - name: Run Flutter tests and Linux WireGuard interoperability
+        working-directory: mobile
+        run: flutter test

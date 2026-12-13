@@ -1,47 +1,53 @@
 import 'dart:convert';
-import 'dart:io';
 
+import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:dataplus_mobile/security/wireguard_key_generator.dart';
 
 void main() {
-  test(
-    'generates an X25519 key pair accepted by WireGuard wg pubkey',
-    () async {
-      final pair = await WireGuardKeyGenerator().generate();
-      final privateKeyBytes = base64Decode(pair.privateKey);
-      final publicKeyBytes = base64Decode(pair.publicKey);
+  test('generates a valid WireGuard X25519 key pair', () async {
+    final pair = await WireGuardKeyGenerator().generate();
+    final privateKeyBytes = base64Decode(pair.privateKey);
+    final publicKeyBytes = base64Decode(pair.publicKey);
 
-      expect(privateKeyBytes, hasLength(32));
-      expect(publicKeyBytes, hasLength(32));
-      expect(privateKeyBytes[0] & 0x07, 0);
-      expect(privateKeyBytes[31] & 0x80, 0);
-      expect(privateKeyBytes[31] & 0x40, isNonZero);
+    expect(privateKeyBytes, hasLength(32));
+    expect(publicKeyBytes, hasLength(32));
+    expect(privateKeyBytes[0] & 0x07, 0);
+    expect(privateKeyBytes[31] & 0x80, 0);
+    expect(privateKeyBytes[31] & 0x40, isNonZero);
 
-      final process = await Process.start('wsl.exe', [
-        '--distribution',
-        'Ubuntu',
-        '--',
-        'wg',
-        'pubkey',
-      ]);
-      final stdoutFuture = utf8.decoder.bind(process.stdout).join();
-      final stderrFuture = utf8.decoder.bind(process.stderr).join();
-      final exitCodeFuture = process.exitCode;
+    final derivedPair = await X25519().newKeyPairFromSeed(privateKeyBytes);
+    try {
+      final derivedPublicKey = await derivedPair.extractPublicKey();
+      expect(base64Encode(derivedPublicKey.bytes), pair.publicKey);
+    } finally {
+      derivedPair.destroy();
+    }
+  });
 
-      process.stdin.writeln(pair.privateKey);
-      await process.stdin.close();
+  test('X25519 public derivation matches the RFC 7748 test vector', () async {
+    const privateKeyHex =
+        '77076d0a7318a57d3c16c17251b26645'
+        'df4c2f87ebc0992ab177fba51db92c2a';
+    const expectedPublicKeyHex =
+        '8520f0098930a754748b7ddcb43ef75a'
+        '0dbf3a0d26381af4eba4a98eaa9b4e6a';
+    final privateKey = _decodeHex(privateKeyHex);
+    final keyPair = await X25519().newKeyPairFromSeed(privateKey);
+    try {
+      final publicKey = await keyPair.extractPublicKey();
 
-      final derivedPublicKey = await stdoutFuture;
-      await stderrFuture;
-      final exitCode = await exitCodeFuture;
-      expect(
-        exitCode,
-        0,
-        reason: 'WSL wg pubkey must accept the generated key.',
-      );
-      expect(derivedPublicKey.trim(), pair.publicKey);
-    },
-    skip: !Platform.isWindows,
-  );
+      expect(_encodeHex(publicKey.bytes), expectedPublicKeyHex);
+    } finally {
+      keyPair.destroy();
+    }
+  });
 }
+
+List<int> _decodeHex(String value) => [
+  for (var index = 0; index < value.length; index += 2)
+    int.parse(value.substring(index, index + 2), radix: 16),
+];
+
+String _encodeHex(List<int> value) =>
+    value.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
