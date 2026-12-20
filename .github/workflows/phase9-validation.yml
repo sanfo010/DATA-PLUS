@@ -12,7 +12,8 @@ on:
       - "package*.json"
       - "tsconfig*.json"
   push:
-    branches: [main]
+    # workflow_dispatch is unavailable until the workflow exists on the default branch.
+    branches: [main, phase9/durable-revocation]
     paths:
       - ".github/workflows/phase9-validation.yml"
       - "scripts/**"
