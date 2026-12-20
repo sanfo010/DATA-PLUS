@@ -1,4 +1,5 @@
 import { createApp } from './app.js'
+import type { DevicePeerManager } from './device-peers.js'
 import { loadConfig } from './config.js'
 
 try {
@@ -11,7 +12,22 @@ try {
     ? app.listen(config.port, '127.0.0.1', onListening)
     : app.listen(config.port, onListening)
 
+  const devices: DevicePeerManager | undefined = app.locals.devicePeers
+  let timer: NodeJS.Timeout | undefined
+  let closing = false
+  async function recover() {
+    try {
+      await devices?.recover()
+    } catch {
+      console.warn('WireGuard recovery incomplete. Will retry.')
+    }
+    if (!closing) timer = setTimeout(recover, 15_000).unref()
+  }
+  if (devices) void recover()
+
   const shutdown = () => {
+    closing = true
+    clearTimeout(timer)
     server.close((error) => {
       if (error) {
         console.error('API shutdown failed.')

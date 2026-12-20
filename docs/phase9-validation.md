@@ -1,0 +1,64 @@
+# DataPlus · Vérification de la phase 9
+
+La phase reste ouverte jusqu’à l’obtention des preuves obligatoires. Une étape ignorée, annulée ou indisponible ne constitue jamais une réussite.
+
+## Lancer la validation sur GitHub
+
+Le fichier [phase9-validation.yml](../.github/workflows/phase9-validation.yml) utilise deux machines virtuelles GitHub standard `ubuntu-24.04`. Aucun secret Supabase distant, serveur externe ou déploiement n’est requis. Les clés de test sont éphémères. Ne pas publier le journal brut de démarrage Supabase.
+
+1. Après approbation du commit et du push, vérifier la révision à tester et le quota gratuit. Dans un dépôt privé, fixer un budget qui bloque les dépenses au-delà du quota inclus. Les autres workflows du dépôt ont leurs propres déclencheurs.
+2. Dans un dépôt public, une demande de fusion ou un push sur `main` touchant les chemins surveillés lance la suite. Dans un dépôt privé, les exécutions automatiques de cette suite nécessitent la variable de dépôt `DATAPLUS_PHASE9_AUTO=true`. Pour la première demande de fusion privée, activer cette variable avant son ouverture uniquement si les dépenses sont bloquées.
+3. Lorsque le fichier existe sur la branche par défaut, une exécution manuelle est disponible via **Actions → Phase 9 - durable WireGuard revocation → Run workflow**. Sélectionner la branche voulue. Ce déclenchement manuel lance les deux jobs même sans la variable.
+4. Relever le SHA testé, le lien d’exécution, les résultats de chaque étape et les tests ignorés. Les deux jobs doivent avoir réellement tourné. Aucun job ne valide automatiquement la phase.
+
+Le premier job vérifie la compilation et le backend. Il démarre ensuite une instance Supabase isolée dans un répertoire neuf, compare ses neuf versions appliquées avec le dépôt et exécute les assertions SQL protégées. Les tests d’intégration utilisent l’authentification, PostgreSQL et PostgREST locaux, puis le test natif vérifie le trafic. Le second job analyse Flutter et teste notamment la compatibilité des clés avec `wg pubkey`.
+
+## Test natif avec deux appareils
+
+La [documentation GitHub](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) décrit l’accès à `sudo` sur les machines Ubuntu. Le [modèle d’isolation de WireGuard](https://www.wireguard.com/netns/) permet d’utiliser des espaces de noms réseau. L’image et le noyau fournis peuvent changer. Le test doit donc créer et interroger une vraie interface de type `wireguard` avant d’accepter le runner.
+
+[Le laboratoire natif](../scripts/phase9/native.sh) crée trois espaces réseau temporaires, une passerelle et deux clients. Chaque client a sa propre clé et une liaison Ethernet virtuelle vers la passerelle. Il n’y a ni route par défaut, ni NAT, ni sortie Internet dans ces espaces. Seul le processus Node extérieur communique avec Supabase sur la boucle locale. Les scripts de passerelle sont copiés en changeant uniquement le répertoire des fichiers.
+
+Les quatre observations obligatoires sont les suivantes.
+
+1. A et B échangent des paquets ICMP avec `10.78.0.1`. Le pilote vérifie les routes, les clés, les échanges WireGuard et les compteurs bidirectionnels.
+2. Un processus Node distinct quitte volontairement au moment de la première attestation, après le retrait réel de A. SQL doit encore indiquer `revoking`. Une nouvelle session et le réenregistrement sont refusés. A ne reçoit aucune réponse et B doit toujours communiquer.
+3. Un autre gestionnaire reprend la file après expiration du bail réel de 90 secondes. Il ne modifie ni l’heure ni le bail en SQL. L’appareil A est révoqué, sa session est arrêtée, B reste actif.
+4. L’interface de la passerelle est supprimée puis recréée avec sa clé initiale. Le test met de côté le marqueur local de révocation pour reproduire des fichiers périmés. L’interface doit d’abord être vide. Après consultation de SQL, seule B revient. Les deux clients retentent une connexion avec leurs clés d’origine. A reste absent et bloqué, B reçoit les réponses.
+
+Un échec de commande ou une route manquante ne prouve pas un blocage. Si les espaces réseau ou WireGuard sont indisponibles, l’étape native échoue. Ne pas désactiver les contrôles du runner.
+
+## Répéter dans un Cloud Linux isolé
+
+Utiliser depuis la racine du dépôt une machine de test sans données réelles, Node 24, Supabase CLI 3.6.0, Python 3, `psql`, Bash et les outils indiqués par le workflow. La file de révocation est globale à une base. Elle doit être réservée à ce test, sans autre worker. La suite crée des comptes et consomme des réservations IP.
+
+```bash
+set -euo pipefail
+export SUPABASE_EXPERIMENTAL_STACK_ENABLED=1 DO_NOT_TRACK=1
+export PHASE9_STACK="$(mktemp -d)"
+trap '(cd "$PHASE9_STACK" && supabase stop)' EXIT
+npm ci
+npm run build
+npm run test:backend
+bash scripts/phase9/start-local.sh
+python3 scripts/phase9/verify-sql.py
+npm run test:phase9:local -- "$PHASE9_STACK"
+bash scripts/phase9/native.sh
+```
+
+Sur une machine sans capacités réseau administratives, utiliser **séparément** `bash scripts/phase9/userspace.sh` à la dernière étape pour produire une preuve en espace utilisateur. Il faut Go 1.23.1 ou plus récent, GCC, Make, les en-têtes Linux, curl, xz et les utilitaires GNU. Le script vérifie la somme SHA-256 de l’archive source de `wg`. La variable facultative `WG_TOOLS_ARCHIVE` accepte une copie locale de cette archive. Trois instances de `wireguard-go` échangent de vrais paquets chiffrés en mémoire, sans interface noyau ni écoute UDP. Les métadonnées de la commande `ip` sont simulées. Ce résultat est indépendant du passage natif obligatoire.
+
+## Vérifications réservées à Windows et WSL
+
+Une machine de test Windows 11 distincte et suffisamment équipée peut effectuer ces contrôles. Le PC personnel de 4 Go n’est pas nécessaire. Utiliser une distribution WSL Ubuntu vide et dédiée, sans clé ni tunnel réel. Ne pas lancer les tests sur une passerelle utilisée par quelqu’un.
+
+| Vérification | Ce qu’il faut constater |
+| --- | --- |
+| `npm run check:wg-physical-readiness` | Windows reconnaît `wsl.exe`, Ubuntu et les outils WireGuard. Vérifier que le laboratoire est vide avant la suite. |
+| `npm run test:wsl-device-peers` | Traduction des chemins Windows vers `/mnt/…`, démarrage via `wsl.exe`, droits des fichiers, gestion indépendante des deux pairs et absence de restauration depuis les seuls fichiers. |
+| Tests Flutter spécifiques à WSL | Depuis `mobile`, activer dans une session PowerShell de test `DATAPLUS_RUN_WSL_WIREGUARD_TEST`, `DATAPLUS_RUN_WSL_STDIN_DIAGNOSTIC` et `DATAPLUS_RUN_WSL_FILE_TEST` à `1`. Lancer `flutter test test/wireguard_key_generator_wsl_integration_test.dart`. Vérifier les trois résultats, la fermeture de l’entrée standard et la gestion des fichiers protégés. |
+| Cycle complet Windows | Avec un backend local de test, interrompre le processus Windows pendant une révocation. Vérifier la libération du verrou WSL, le redémarrage de la distribution et de l’API, la conservation de la clé serveur, l’inventaire et le trafic des deux appareils. Vérifier aussi la connectivité à travers le pare-feu et le réseau virtuel Windows sans les désactiver. |
+
+Le test Linux ne couvre ni les redirections de flux Windows, ni les chemins sur les lecteurs Windows, ni le cycle de vie de WSL. Les deux appareils du laboratoire sont virtuels. Un test avec des téléphones physiques constitue une preuve distincte.
+
+La [procédure Staging](phase9-staging.md) ne fait partie d’aucun workflow automatique.

@@ -1,4 +1,5 @@
 -- Run only against local Supabase after setting dataplus.local_sql_test=enabled.
+-- Pass the local test password via dataplus.local_sql_test_password for dblink.
 do $$
 begin
   if current_setting('dataplus.local_sql_test', true) is distinct from 'enabled' then
@@ -21,6 +22,14 @@ select set_config(
 
 do $$
 declare
+  -- Supabase's postgres role needs password authentication for dblink. Use
+  -- the server's own address and port inside Docker, or its native socket.
+  v_connection constant text := format(
+    'host=%s port=%s dbname=%s user=%s connect_timeout=5 password=%s',
+    coalesce(host(inet_server_addr()), split_part(current_setting('unix_socket_directories'), ',', 1)),
+    current_setting('port'), current_database(), current_user,
+    current_setting('dataplus.local_sql_test_password', true)
+  );
   v_user_id constant uuid := '00000000-0000-4000-8000-000000000001';
   v_device_id constant uuid := '00000000-0000-4000-8000-000000000002';
   v_device_two_id constant uuid := '00000000-0000-4000-8000-000000000003';
@@ -73,10 +82,12 @@ begin
   if not exists (select 1 from pg_roles where rolname = 'service_role') then
     raise exception 'This test requires the local Supabase service_role.';
   end if;
+  -- INET compares the shared network prefix before the host bits. Use
+  -- reservation networks whose base is above the lower bound 10.78.0.10.
   if '10.78.0.10/24'::inet >= inet '10.78.0.10'
     or not ('10.78.0.10/32'::inet >= inet '10.78.0.10')
-    or not ('10.78.0.15/24'::inet >= inet '10.78.0.10')
-    or not ('10.78.0.15/24'::inet <= inet '10.78.0.254') then
+    or not ('10.78.0.15/30'::inet >= inet '10.78.0.10')
+    or not ('10.78.0.15/30'::inet <= inet '10.78.0.254') then
     raise exception 'PostgreSQL inet ordering does not match the reservation range fixture assumptions.';
   end if;
   if not exists (
@@ -239,7 +250,7 @@ begin
   end if;
 
   -- The second connection tries the same user lock while this transaction holds it.
-  perform public.dblink_connect('revocation_concurrency', 'dbname=' || current_database());
+  perform public.dblink_connect('revocation_concurrency', v_connection);
   perform pg_advisory_xact_lock(hashtextextended(v_user_id::text, 0));
   select lock_acquired into v_lock_acquired
   from public.dblink(
@@ -287,7 +298,7 @@ begin
     (v_collision_reservation_device_id, v_user_id, 'Saga address collision device', 'unknown', '00000000-0000-4000-8000-000000000021'),
     (v_mask_collision_peer_device_id, v_user_id, 'Saga mask collision peer', 'unknown', '00000000-0000-4000-8000-000000000026'),
     (v_mask_collision_reservation_device_id, v_user_id, 'Saga mask collision reservation', 'unknown', '00000000-0000-4000-8000-000000000027'),
-    (v_concurrency_device_id, v_concurrency_user_id, 'Saga reservation concurrency device', 'unknown', '00000000-0000-4000-8000-000000000028'),
+    (v_concurrency_device_id, v_user_id, 'Saga reservation concurrency device', 'unknown', '00000000-0000-4000-8000-000000000028'),
     (v_allocator_device_id, v_user_id, 'Saga normalized allocator device', 'unknown', '00000000-0000-4000-8000-000000000034'),
     (v_ipv6_collision_device_id, v_user_id, 'Saga IPv6 collision device', 'unknown', '00000000-0000-4000-8000-000000000038'),
     (v_expired_lease_device_id, v_user_id, 'Saga expired lease device', 'unknown', '00000000-0000-4000-8000-000000000040'),
@@ -310,7 +321,7 @@ begin
   returning id into v_historical_peer_id;
 
   insert into public.wireguard_device_peer_ip_reservations (device_id, public_key, assigned_ip)
-  values (v_device_id, v_test_key, '10.78.0.15/24');
+  values (v_device_id, v_test_key, '10.78.0.15/30');
 
   insert into public.wireguard_device_peer_ip_reservations (device_id, public_key, assigned_ip)
   values (v_orphan_device_id, repeat('C', 43) || '=', '10.78.0.16');
@@ -331,12 +342,17 @@ begin
     device_id, public_key, assigned_ip
   )
   values (
-    v_mask_collision_reservation_device_id, repeat('N', 43) || '=', '10.78.0.23/16'
+    v_mask_collision_reservation_device_id, repeat('N', 43) || '=', '10.78.0.23/28'
   );
+  -- The insert trigger locks the owner's ID until rollback. Assign this
+  -- fixture to the second user afterwards so dblink can take that user's
+  -- lock while the local transaction still sees the existing reservation.
   insert into public.wireguard_device_peer_ip_reservations (
     device_id, public_key, assigned_ip
   )
   values (v_concurrency_device_id, repeat('P', 43) || '=', '10.78.0.24');
+  update public.devices set user_id = v_concurrency_user_id
+  where id = v_concurrency_device_id;
 
   insert into public.wireguard_device_peers (
     user_id, device_id, key_version, public_key, assigned_ip
@@ -347,15 +363,18 @@ begin
 
   -- Model the shared user lock held by revocation while an idempotent reserve waits.
   -- This cannot fence a WSL enrollment already started outside the SQL transaction.
-  perform public.dblink_connect('reservation_lock', 'dbname=' || current_database());
-  perform locked
+  perform public.dblink_connect('reservation_lock', v_connection);
+  select locked into v_lock_acquired
   from public.dblink(
     'reservation_lock',
     format(
-      'select true from (select pg_advisory_lock(%s)) as acquired',
+      'select pg_try_advisory_lock(%s)',
       hashtextextended(v_concurrency_user_id::text, 0)
     )
   ) as remote_lock(locked boolean);
+  if v_lock_acquired is distinct from true then
+    raise exception 'The concurrent reservation test could not acquire its serialization lock.';
+  end if;
   perform set_config('lock_timeout', '100ms', true);
   v_error_raised := false;
   begin
@@ -433,7 +452,7 @@ begin
   end if;
 
   v_reserved_ip := public.reserve_wireguard_device_peer(v_device_id, v_test_key);
-  if v_reserved_ip <> '10.78.0.15/24' then
+  if v_reserved_ip::inet is distinct from inet '10.78.0.15/30' then
     raise exception 'An idempotent reservation for an active device changed its assigned address.';
   end if;
   update public.wireguard_device_peer_ip_allocator
@@ -442,7 +461,7 @@ begin
   v_reserved_ip := public.reserve_wireguard_device_peer(
     v_active_reservation_device_id, repeat('L', 43) || '='
   );
-  if v_reserved_ip <> '10.78.0.20'
+  if v_reserved_ip::inet is distinct from inet '10.78.0.20/32'
     or not exists (
       select 1
       from public.wireguard_device_peer_ip_reservations
@@ -458,7 +477,7 @@ begin
   v_reserved_ip := public.reserve_wireguard_device_peer(
     v_allocator_device_id, repeat('T', 43) || '='
   );
-  if v_reserved_ip <> '10.78.0.25'
+  if v_reserved_ip::inet is distinct from inet '10.78.0.25/32'
     or not exists (
       select 1
       from public.wireguard_device_peer_ip_reservations
@@ -479,7 +498,7 @@ begin
   end;
   if not v_error_raised
     or (select assigned_ip from public.wireguard_device_peer_ip_reservations
-      where device_id = v_device_id) <> '10.78.0.15/24'::inet then
+      where device_id = v_device_id) <> '10.78.0.15/30'::inet then
     raise exception 'An immutable device peer IP reservation was changed.';
   end if;
 
@@ -1137,7 +1156,7 @@ begin
       from public.wireguard_device_peer_ip_reservations
       where device_id = v_device_id
         and public_key = v_test_key
-        and assigned_ip = '10.78.0.15/24'::inet
+        and assigned_ip = '10.78.0.15/30'::inet
     ) then
     raise exception 'Finalization did not persist peer, device, and session state.';
   end if;
@@ -1338,7 +1357,7 @@ begin
   from public.get_wireguard_peer_revocation_targets_v2(
     v_claim.id, v_claim.lease_token, v_claim.fencing_epoch, v_claim.scope_revision
   );
-  if v_target_source <> 'empty_inventory'
+  if v_target_source is distinct from 'empty_inventory'
     or exists (
       select 1
       from public.get_wireguard_peer_revocation_targets_v2(
@@ -1347,6 +1366,8 @@ begin
       where target_id is not null
         or peer_id is not null
         or public_key_snapshot is not null
+        or assigned_ip_snapshot is not null
+        or captured_scope_revision is not null
     )
     or exists (
       select 1 from public.wireguard_device_peers
@@ -1901,6 +1922,9 @@ begin
   );
 
   update public.vpn_sessions
+  set status = 'stopping'
+  where id = v_legacy_session_id;
+  update public.vpn_sessions
   set status = 'stopped', stopped_at = clock_timestamp()
   where id = v_legacy_session_id;
   if (select status from public.vpn_sessions where id = v_legacy_session_id) <> 'stopped' then
@@ -1983,7 +2007,7 @@ begin
   end if;
 
   insert into public.wireguard_device_peer_ip_reservations (device_id, public_key, assigned_ip)
-  values (v_unverified_device_id, repeat('G', 43) || '=', '10.78.0.18/16');
+  values (v_unverified_device_id, repeat('G', 43) || '=', '10.78.0.18/28');
   v_error_raised := false;
   begin
     perform public.begin_wireguard_peer_revocation(
@@ -2126,7 +2150,7 @@ begin
     or v_claim.lease_owner <> '00000000-0000-4000-8000-000000000132'
     or v_claim.lease_token is null
     or v_claim.lease_expires_at <= clock_timestamp() then
-    raise exception 'The /24-versus-/16 host collision operation did not receive its expected lease.';
+    raise exception 'The /24-versus-/28 host collision operation did not receive its expected lease.';
   end if;
   select target_id, assigned_ip_snapshot
   into v_target_id, v_snapshot_ip
@@ -2144,7 +2168,7 @@ begin
         and targets.target_is_ambiguous
         and targets.assigned_ip_snapshot = '10.78.0.23/24'::inet
     ) then
-    raise exception 'The /24-versus-/16 same-host collision was not reported as an ambiguous target.';
+    raise exception 'The /24-versus-/28 same-host collision was not reported as an ambiguous target.';
   end if;
   perform public.record_wireguard_peer_revocation_target_attestation(
     '00000000-0000-4000-8000-000000000133', v_claim.id, v_target_id,

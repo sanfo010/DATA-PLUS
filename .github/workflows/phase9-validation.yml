@@ -1,0 +1,114 @@
+name: Phase 9 - durable WireGuard revocation
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/phase9-validation.yml"
+      - "scripts/**"
+      - "server/**"
+      - "supabase/**"
+      - "mobile/**"
+      - "package*.json"
+      - "tsconfig*.json"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/phase9-validation.yml"
+      - "scripts/**"
+      - "server/**"
+      - "supabase/**"
+      - "mobile/**"
+      - "package*.json"
+      - "tsconfig*.json"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase9-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: SQL, Node, recovery and native WireGuard
+    if: github.event_name == 'workflow_dispatch' || github.event.repository.private == false || vars.DATAPLUS_PHASE9_AUTO == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      DO_NOT_TRACK: "1"
+      SUPABASE_EXPERIMENTAL_STACK_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Install Linux laboratory tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wireguard-tools iproute2 iputils-ping postgresql-client
+          npm install --prefix "$RUNNER_TEMP/cli" --no-audit --no-fund supabase@3.6.0
+          echo "$RUNNER_TEMP/cli/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Build and check test drivers
+        run: |
+          npm ci --no-fund --no-audit
+          npm run build
+          node_modules/.bin/tsc --ignoreConfig --noEmit --target es2022 --strict --module nodenext \
+            --skipLibCheck --types node server/src/express.d.ts scripts/phase9/*.ts
+          for file in scripts/*device*.sh scripts/phase9/*.sh; do bash -n "$file"; done
+
+      - name: Backend tests including recovery and concurrent operations
+        run: npm run test:backend
+
+      - name: Allocate a disposable Supabase directory
+        run: |
+          sandbox=$(mktemp -d "$RUNNER_TEMP/dataplus-XXXXXXXX")
+          echo "PHASE9_STACK=$sandbox" >> "$GITHUB_ENV"
+
+      - name: Start local Supabase and apply all nine migrations
+        run: bash scripts/phase9/start-local.sh
+
+      - name: Verify migration history and run guarded SQL assertions
+        run: python3 scripts/phase9/verify-sql.py
+
+      - name: Exercise local RPCs, HTTP, failure recovery and concurrency
+        run: npm run test:phase9:local -- "$PHASE9_STACK"
+
+      - name: Require native two-device traffic, worker interruption and gateway restart
+        run: bash scripts/phase9/native.sh
+
+      - name: Stop only this local stack
+        if: always() && env.PHASE9_STACK != ''
+        run: |
+          if [[ -f "$PHASE9_STACK/start.log" ]]; then
+            cd "$PHASE9_STACK"
+            supabase stop >stop.log 2>&1
+          fi
+
+  flutter:
+    name: Flutter and wg pubkey on Linux
+    if: github.event_name == 'workflow_dispatch' || github.event.repository.private == false || vars.DATAPLUS_PHASE9_AUTO == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          flutter-version: "3.44.4"
+          channel: stable
+          cache: false
+      - name: Install WireGuard and check Flutter
+        working-directory: mobile
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wireguard-tools
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub
+          flutter test --no-pub --reporter expanded

@@ -12,7 +12,7 @@ import { LocalWslWireGuardGateway } from './gateway-local-wsl.js'
 import { LocalWslDeviceGateway, type DeviceWireGuardGateway } from './gateway-wsl-devices.js'
 import { DevicePeerManager } from './device-peers.js'
 import { DevicePeerSessionManager } from './device-peer-sessions.js'
-import type { LabRepository } from './lab-contracts.js'
+import type { DeviceRepository } from './lab-contracts.js'
 import { SupabaseLabRepository } from './lab-repository.js'
 import { LabSessionManager } from './lab-sessions.js'
 import { createApiRouter } from './routes/api.js'
@@ -26,7 +26,7 @@ type AppDependencies = {
   usageEventRecorder?: UsageEventRecorder
   gateway?: WireGuardGateway
   deviceGateway?: DeviceWireGuardGateway
-  labRepository?: LabRepository
+  labRepository?: DeviceRepository
 }
 
 export function createApp(config: ServerConfig, dependencies: AppDependencies = {}) {
@@ -44,19 +44,31 @@ export function createApp(config: ServerConfig, dependencies: AppDependencies = 
   const deviceGateway = dependencies.deviceGateway ?? (config.wireGuardDevicesEnabled
     ? new LocalWslDeviceGateway()
     : undefined)
+  const labSessions = gateway
+    ? new LabSessionManager(
+      gateway,
+      config.wireGuardSessionPersistenceEnabled ? repository : undefined,
+      deviceGateway && repository ? async (userId, deviceId, start) => deviceGateway.exclusive(async () => {
+        const rows = await repository.authorizations(deviceId)
+        if (!rows.some(row => row.device_id === deviceId && row.user_id === userId && row.device_allowed === true)) {
+          throw new ApiError(409, 'Device is not authorized for a new session.', 'device_blocked')
+        }
+        return start()
+      }) : undefined,
+    )
+    : undefined
+
   const devicePeers = deviceGateway && repository
-    ? new DevicePeerManager(deviceGateway, repository, config.wireGuardDeviceEndpoint)
+    ? new DevicePeerManager(
+      deviceGateway, repository, config.wireGuardDeviceEndpoint,
+      labSessions,
+    )
     : undefined
   const devicePeerSessions = devicePeers && deviceGateway && repository
       && config.wireGuardSessionPersistenceEnabled
     ? new DevicePeerSessionManager(deviceGateway, repository)
     : undefined
-  const labSessions = gateway
-    ? new LabSessionManager(
-      gateway,
-      config.wireGuardSessionPersistenceEnabled ? repository : undefined,
-    )
-    : undefined
+  if (devicePeers) app.locals.devicePeers = devicePeers
 
   app.disable('x-powered-by')
   app.use(helmet())
@@ -124,9 +136,8 @@ export function createApp(config: ServerConfig, dependencies: AppDependencies = 
   })
 
   app.use('/api/v1', createApiRouter(authenticator, async (userId, deviceId, data) => {
-    await labSessions?.revokeDevice(userId, deviceId)
-    await devicePeers?.revokeOnDeviceRemoval(userId, data, deviceId)
-    await devicePeerSessions?.stopForDevice(userId, deviceId)
+    if (devicePeers) await devicePeers.revokeOnDeviceRemoval(userId, data, deviceId)
+    else await labSessions?.revokeDevice(userId, deviceId)
   }))
   if (devicePeers) {
     app.use('/api/v1/devices', createDevicePeerRouter(authenticator, devicePeers))

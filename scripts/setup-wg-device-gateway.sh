@@ -6,30 +6,34 @@ PEERS="$LAB/peers"
 umask 077
 mkdir -p "$PEERS"
 chmod 700 "$LAB" "$PEERS"
-exec 9>"$LAB/peers.lock"
+if [[ ! /proc/$$/fd/9 -ef "$LAB/peers.lock" ]]; then
+  exec 9>"$LAB/peers.lock"
+fi
 flock -x 9
 
-if [[ ! -s "$LAB/server.key" ]]; then
-  wg genkey > "$LAB/server.key"
-fi
-chmod 600 "$LAB/server.key"
-
-if ! ip link show dev wgdpdev0 >/dev/null 2>&1; then
+# Never bring an unknown identity or a down interface with cached peers online.
+if ip link show dev wgdpdev0 >/dev/null 2>&1; then
+  expected="$(wg pubkey < "$LAB/server.key")"
+  current="$(wg show wgdpdev0 public-key)"
+  [[ "$current" == "$expected" ]] || exit 3
+  link="$(ip -o link show dev wgdpdev0)"
+  if [[ ! "$link" =~ [\<,]UP[,\>] ]]; then
+    existing="$(wg show wgdpdev0 peers)"
+    [[ -z "$existing" ]] || exit 4
+  fi
+else
+  if [[ ! -s "$LAB/server.key" ]]; then
+    if compgen -G "$PEERS/*" >/dev/null; then exit 3; fi
+    wg genkey > "$LAB/server.key"
+  fi
+  chmod 600 "$LAB/server.key"
   ip link add dev wgdpdev0 type wireguard
 fi
+
 wg set wgdpdev0 listen-port 51821 private-key "$LAB/server.key"
 if ! ip -o -4 addr show dev wgdpdev0 | grep -Fq '10.78.0.1/24'; then
   ip addr add 10.78.0.1/24 dev wgdpdev0
 fi
 ip link set wgdpdev0 up
-
-shopt -s nullglob
-for peer_dir in "$PEERS"/*; do
-  [[ -d "$peer_dir" && -s "$peer_dir/public.key" && -s "$peer_dir/address" ]] || continue
-  [[ -f "$peer_dir/revoked" ]] && continue
-  public_key="$(cat "$peer_dir/public.key")"
-  address="$(cat "$peer_dir/address")"
-  wg set wgdpdev0 peer "$public_key" allowed-ips "$address/32"
-done
-
+# Only the backend can restore peers, after fresh SQL authorization.
 echo "DATAPLUS_WG_DEVICE_GATEWAY_READY"

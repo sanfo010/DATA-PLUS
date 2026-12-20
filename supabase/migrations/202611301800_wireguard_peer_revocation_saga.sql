@@ -424,14 +424,14 @@ set search_path = pg_catalog, public, pg_temp
 as $$
   select exists (
     select 1
-    from public.wireguard_device_peer_revocation_finalization_authorizations authorization
+    from public.wireguard_device_peer_revocation_finalization_authorizations as finalization
     join public.wireguard_device_peer_revocations operation
-      on operation.id = authorization.operation_id
-    where authorization.transaction_id = pg_catalog.txid_current()
-      and authorization.operation_id = p_operation_id
-      and authorization.scope_revision = operation.scope_revision
-      and authorization.fencing_epoch = operation.fencing_epoch
-      and authorization.lease_token = operation.lease_token
+      on operation.id = finalization.operation_id
+    where finalization.transaction_id = pg_catalog.txid_current()
+      and finalization.operation_id = p_operation_id
+      and finalization.scope_revision = operation.scope_revision
+      and finalization.fencing_epoch = operation.fencing_epoch
+      and finalization.lease_token = operation.lease_token
       and operation.status = 'processing'
       and operation.lease_expires_at > pg_catalog.clock_timestamp()
   );
@@ -1384,7 +1384,6 @@ begin
     v_operation.lease_expires_at,
     null::uuid,
     null::uuid,
-    null::text,
     null::text,
     'empty_inventory'::text,
     null::integer,
@@ -2383,6 +2382,6 @@ comment on function public.resolve_wireguard_peer_revocation_manual_review(uuid,
 comment on function public.request_dataplus_session(uuid, uuid) is
   'Creates a requested control-plane record only when no device revocation is active.';
 comment on function public.reserve_wireguard_device_peer(uuid, text) is
-  'Serializes every reservation request, including idempotent returns, with revocation using the shared user advisory lock and device row lock. The backend reserves before gateway mutation and the gateway scripts serialize enrollment and removal; SQL alone cannot fence an external command already in flight.';
+  'Serializes every reservation request, including idempotent returns, with revocation using the shared user advisory lock and device row lock. The backend must reserve before gateway mutation. SQL alone cannot fence an external command already in flight.';
 comment on function public.revoke_dataplus_device(uuid) is
-  'Compatibility-only RPC. It never performs gateway revocation and succeeds only after a completed device-scope saga with no open sessions. Every captured target must have a matching peer_absent attestation; a targetless completion must have the finalizer''s locked empty-SQL-inventory proof. Current backend routes use DevicePeerManager for both peer and device revocation, reconcile the complete gateway inventory, attest actual targets only, and call this RPC only after saga completion.';
+  'Compatibility-only RPC. It never performs gateway revocation and succeeds only after a completed device-scope saga with no open sessions. Every captured target must have a matching peer_absent attestation. A targetless completion must have the finalizer''s locked empty-SQL-inventory proof. The backend must reconcile the complete gateway inventory, attest actual targets only, and call this RPC only after saga completion.';

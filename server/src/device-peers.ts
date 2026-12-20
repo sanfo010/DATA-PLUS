@@ -1,20 +1,31 @@
 import { randomUUID } from 'node:crypto'
+import type { LabSessionManager } from './lab-sessions.js'
 import type { UserDataService } from './contracts.js'
 import { ApiError, notFound } from './errors.js'
 import type {
   DeviceWireGuardGateway,
   LocalWireGuardPeer,
 } from './gateway-wsl-devices.js'
-import type { LabRepository, WireGuardDevicePeer } from './lab-contracts.js'
+import type { DeviceRepository, WireGuardDevicePeer } from './lab-contracts.js'
+import { activate, gatewayIdentity, requirePermission, RevocationWorker, validAddress, validKey } from './wireguard-revocations.js'
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
 export class DevicePeerManager {
+  private readonly revocations: RevocationWorker
+
   constructor(
     private readonly gateway: DeviceWireGuardGateway,
-    private readonly repository: LabRepository,
+    private readonly repository: DeviceRepository,
     private readonly clientEndpoint?: string,
-  ) {}
+    shared?: LabSessionManager,
+  ) {
+    this.revocations = new RevocationWorker(gateway, repository, shared)
+  }
+
+  async recover() {
+    await this.revocations.recover()
+  }
 
   async list(userId: string): Promise<WireGuardDevicePeer[]> {
     return this.repository.listPeers(userId)
@@ -64,6 +75,7 @@ export class DevicePeerManager {
     ) {
       throw new ApiError(503, 'The active WireGuard peer configuration is unavailable.', 'device_configuration_unavailable')
     }
+    await requirePermission(this.repository, peer, observation.serverPublicKey)
     const configuredPort = Number(this.clientEndpoint.slice(this.clientEndpoint.lastIndexOf(':') + 1))
     if (configuredPort !== observation.listenPort) {
       throw new ApiError(503, 'The configured WireGuard endpoint port does not match the gateway.', 'device_endpoint_mismatch')
@@ -96,90 +108,62 @@ export class DevicePeerManager {
     publicKey: string,
   ): Promise<{ peer: WireGuardDevicePeer; gateway: LocalWireGuardPeer }> {
     await this.requireOwnedActiveDevice(userId, data, deviceId)
-    if (!/^[A-Za-z0-9+/]{43}=$/.test(publicKey)) {
+    if (!validKey(publicKey)) {
       throw new ApiError(400, 'public_key is not a valid WireGuard public key.', 'invalid_request')
     }
-    const previous = await this.repository.getPeer(userId, deviceId)
-    if (previous?.status === 'revoked') {
-      throw new ApiError(409, 'This device identity was revoked; key rotation must be completed before reprovisioning.', 'peer_revoked')
-    }
-
-    if (previous) {
-      const storedIdentity = await this.gateway.getDeviceStatus(deviceId)
-      if (!storedIdentity || storedIdentity.publicKey !== previous.public_key) {
-        throw new ApiError(409, 'The stored device identity is missing from the local key store; manual recovery is required.', 'peer_identity_missing')
+    return this.gateway.exclusive(async locked => {
+      let peer = await this.repository.getPeer(userId, deviceId)
+      if (peer && (peer.status !== 'active' || peer.public_key !== publicKey)) {
+        throw new ApiError(409, 'This device identity cannot be re-enrolled.', 'peer_blocked')
       }
-    }
-    const gatewayPeer = await this.gateway.enrollPublicKey(deviceId, publicKey)
-    if (previous && (previous.public_key !== publicKey || previous.public_key !== gatewayPeer.publicKey)) {
-      throw new ApiError(502, 'The gateway peer does not match the stored public identity.', 'gateway_identity_mismatch')
-    }
-    let peer = previous
-    if (!peer) {
-      try {
-        peer = await this.repository.createPeer({
-          id: randomUUID(),
-          user_id: userId,
-          device_id: deviceId,
-          key_version: 1,
-          public_key: gatewayPeer.publicKey,
-          assigned_ip: gatewayPeer.assignedIp,
-          status: 'active',
-        })
-      } catch (error) {
-        const concurrentPeer = await this.repository.getPeer(userId, deviceId)
-        if (
-          !concurrentPeer
-          || concurrentPeer.status !== 'active'
-          || concurrentPeer.public_key !== gatewayPeer.publicKey
-          || concurrentPeer.assigned_ip !== gatewayPeer.assignedIp
-        ) {
-          throw error
+      if (peer) await requirePermission(this.repository, peer)
+      await locked.setup()
+      if (!peer) {
+        const { serverPublicKey } = await locked.inventory()
+        if (publicKey === serverPublicKey) {
+          throw new ApiError(400, 'The device must have its own public key.', 'invalid_request')
         }
-        peer = concurrentPeer
+        const identity = gatewayIdentity(serverPublicKey)
+        const ip = await this.repository.reserve(deviceId, publicKey)
+        if (!validAddress(ip)) throw new ApiError(502, 'Invalid IP reservation.', 'invalid_reservation')
+        try {
+          peer = await this.repository.createPeer({
+            id: randomUUID(), user_id: userId, device_id: deviceId, key_version: 1,
+            public_key: publicKey, assigned_ip: ip, status: 'active', gateway_identity: identity,
+          })
+        } catch (error) {
+          peer = await this.repository.getPeer(userId, deviceId)
+          if (!peer || peer.public_key !== publicKey || peer.assigned_ip !== ip) throw error
+        }
       }
-    }
-    if (
-      peer.public_key !== gatewayPeer.publicKey
-      || peer.assigned_ip !== gatewayPeer.assignedIp
-      || peer.status !== 'active'
-    ) {
-      throw new ApiError(502, 'The gateway peer does not match the stored device identity.', 'gateway_identity_mismatch')
-    }
-    return { peer: this.publicPeer(peer), gateway: gatewayPeer }
+      if (peer.user_id !== userId || peer.device_id !== deviceId || peer.public_key !== publicKey) {
+        throw new ApiError(502, 'Unexpected peer identity.', 'gateway_identity_mismatch')
+      }
+      await activate(locked, this.repository, peer)
+      const observed = await this.gateway.getDeviceStatus(deviceId)
+      if (!observed?.interfaceLoaded || observed.status !== 'active'
+        || observed.publicKey !== publicKey || observed.assignedIp !== peer.assigned_ip) {
+        throw new ApiError(503, 'The enrolled gateway peer could not be verified.', 'gateway_peer_unconfirmed')
+      }
+      return { peer: this.publicPeer(peer), gateway: observed }
+    })
   }
 
   async revoke(userId: string, data: UserDataService, deviceId: string): Promise<WireGuardDevicePeer> {
     await this.requireOwnedDevice(userId, data, deviceId)
     const peer = await this.repository.getPeer(userId, deviceId)
     if (!peer) throw notFound('WireGuard peer not found for this device.')
-    return this.revokePeer(userId, deviceId, peer)
+    await this.revocations.request(userId, deviceId, peer)
+    const revoked = await this.repository.getPeer(userId, deviceId)
+    if (revoked?.id !== peer.id || revoked.status !== 'revoked') {
+      throw new ApiError(409, 'The stored device peer changed during revocation.', 'peer_state_conflict')
+    }
+    return this.publicPeer(revoked)
   }
 
   async revokeOnDeviceRemoval(userId: string, data: UserDataService, deviceId: string): Promise<void> {
     await this.requireOwnedDevice(userId, data, deviceId)
-    const peer = await this.repository.getPeer(userId, deviceId)
-    if (!peer || peer.status === 'revoked') return
-    await this.revokePeer(userId, deviceId, peer)
-  }
-
-  private async revokePeer(
-    userId: string,
-    deviceId: string,
-    peer: WireGuardDevicePeer,
-  ): Promise<WireGuardDevicePeer> {
-    if (peer.status === 'revoked') return this.publicPeer(peer)
-
-    await this.gateway.revokeDevice(deviceId)
-    const observed = await this.gateway.getDeviceStatus(deviceId)
-    if (observed?.status !== 'revoked') {
-      throw new ApiError(503, 'The gateway did not confirm device peer revocation.', 'gateway_revoke_unconfirmed')
-    }
-    const revoked = await this.repository.revokePeer(userId, deviceId)
-    if (!revoked) {
-      throw new ApiError(409, 'The stored device peer changed during revocation.', 'peer_state_conflict')
-    }
-    return this.publicPeer(revoked)
+    await this.revocations.request(userId, deviceId)
   }
 
   private async requireOwnedActiveDevice(

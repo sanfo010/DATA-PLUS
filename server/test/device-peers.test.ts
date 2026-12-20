@@ -9,9 +9,12 @@ import type {
   UserDataService,
 } from '../src/contracts.js'
 import { createApp } from '../src/app.js'
+import { DevicePeerManager } from '../src/device-peers.js'
+import { DevicePeerSessionManager } from '../src/device-peer-sessions.js'
+import { randomUUID } from 'node:crypto'
 import type { ServerConfig } from '../src/config.js'
-import type { DeviceWireGuardGateway, LocalWireGuardPeer } from '../src/gateway-wsl-devices.js'
-import type { LabRepository, NewWireGuardDevicePeer, PersistentLabSession, WireGuardDevicePeer } from '../src/lab-contracts.js'
+import { DeviceGateway } from './support/device-gateway.js'
+import { MemoryDevices } from './support/device-repository.js'
 
 const userA = '00000000-0000-4000-8000-000000000001'
 const userB = '00000000-0000-4000-8000-000000000002'
@@ -41,7 +44,7 @@ class DeviceData implements UserDataService {
       ? [accountDevice(userA, deviceA), accountDevice(userA, deviceA2)]
       : [accountDevice(userB, deviceB)]
   }
-  async registerDevice() { throw new Error('not used') }
+  async registerDevice(): Promise<never> { throw new Error('not used') }
   async revokeDevice(userId: string, id: string) {
     const found = (await this.listDevices(userId)).find((candidate) => candidate.id === id)
     if (!found) throw new Error('not found')
@@ -49,7 +52,7 @@ class DeviceData implements UserDataService {
   }
   async listSessions() { return [] }
   async getSession() { return null }
-  async requestSession() { throw new Error('not used') }
+  async requestSession(): Promise<never> { throw new Error('not used') }
   async stopSession() { return null }
 }
 
@@ -58,79 +61,6 @@ class DeviceAuthenticator implements TokenAuthenticator {
     if (token === 'a') return { user: { id: userA, email: undefined }, data: new DeviceData(userA) }
     if (token === 'b') return { user: { id: userB, email: undefined }, data: new DeviceData(userB) }
     return null
-  }
-}
-
-class DeviceGateway implements DeviceWireGuardGateway {
-  readonly peers = new Map<string, LocalWireGuardPeer>()
-
-  async enrollPublicKey(deviceId: string, publicKey: string): Promise<LocalWireGuardPeer> {
-    const existing = this.peers.get(deviceId)
-    if (existing?.status === 'revoked') throw new Error('revoked')
-    if (existing) {
-      if (existing.publicKey !== publicKey) throw new Error('key mismatch')
-      return existing
-    }
-    const index = this.peers.size + 1
-    const peer: LocalWireGuardPeer = {
-      deviceId,
-      publicKey,
-      assignedIp: `10.78.0.${index + 9}`,
-      status: 'active',
-      interfaceLoaded: true,
-      createdAt: new Date().toISOString(),
-      handshakeAt: null,
-      rxBytes: '0',
-      txBytes: '0',
-      serverPublicKey: Buffer.alloc(32, 99).toString('base64'),
-      listenPort: 51821,
-    }
-    this.peers.set(deviceId, peer)
-    return peer
-  }
-  async getDeviceStatus(deviceId: string) { return this.peers.get(deviceId) ?? null }
-  async revokeDevice(deviceId: string) {
-    const peer = this.peers.get(deviceId)
-    if (peer) this.peers.set(deviceId, { ...peer, status: 'revoked', interfaceLoaded: false })
-  }
-}
-
-class DeviceRepository implements LabRepository {
-  readonly peers = new Map<string, WireGuardDevicePeer>()
-  readonly sessions = new Map<string, PersistentLabSession>()
-  private peerKey(userId: string, deviceId: string) { return `${userId}:${deviceId}` }
-  async createPeer(input: NewWireGuardDevicePeer): Promise<WireGuardDevicePeer> {
-    const peer = { ...input, created_at: new Date().toISOString(), revoked_at: null }
-    this.peers.set(this.peerKey(peer.user_id, peer.device_id), peer)
-    return peer
-  }
-  async getPeer(userId: string, deviceId: string) {
-    return this.peers.get(this.peerKey(userId, deviceId)) ?? null
-  }
-  async listPeers(userId: string) {
-    return [...this.peers.values()].filter((peer) => peer.user_id === userId)
-  }
-  async revokePeer(userId: string, deviceId: string) {
-    const peer = await this.getPeer(userId, deviceId)
-    if (!peer || peer.status === 'revoked') return null
-    const revoked = { ...peer, status: 'revoked' as const, revoked_at: new Date().toISOString() }
-    this.peers.set(this.peerKey(userId, deviceId), revoked)
-    return revoked
-  }
-  async findLabSessionByIdempotency(userId: string, key: string) {
-    return [...this.sessions.values()].find((item) =>
-      item.user_id === userId && item.idempotency_key === key) ?? null
-  }
-  async getLabSession(userId: string, sessionId: string) {
-    const session = this.sessions.get(sessionId)
-    return session?.user_id === userId ? session : null
-  }
-  async createLabSession(session: PersistentLabSession) { this.sessions.set(session.id, { ...session }) }
-  async updateLabSession(session: PersistentLabSession) { this.sessions.set(session.id, { ...session }) }
-  async getOpenLabSessions(mode: PersistentLabSession['gateway_mode']) {
-    return [...this.sessions.values()].filter((session) =>
-      session.gateway_mode === mode
-      && ['requested', 'authorized', 'connecting', 'connected', 'interrupted', 'stopping'].includes(session.status))
   }
 }
 
@@ -147,11 +77,11 @@ const config: ServerConfig = {
 let server: ReturnType<ReturnType<typeof createApp>['listen']>
 let baseUrl = ''
 let gateway: DeviceGateway
-let repository: DeviceRepository
+let repository: MemoryDevices
 
 before(async () => {
   gateway = new DeviceGateway()
-  repository = new DeviceRepository()
+  repository = new MemoryDevices()
   server = createApp(config, {
     authenticator: new DeviceAuthenticator(),
     deviceGateway: gateway,
@@ -273,4 +203,87 @@ test('device peers are unique, owner-scoped, revocable independently, and config
   assert.equal((await revoked.json()).data.status, 'revoked')
   assert.equal(gateway.peers.get(deviceA)?.status, 'revoked')
   assert.equal(gateway.peers.get(deviceA2)?.status, 'active')
+})
+
+async function isolated() {
+  const gateway = new DeviceGateway()
+  const repo = new MemoryDevices()
+  const data = new DeviceData(userA)
+  const key = Buffer.alloc(32, 29).toString('base64')
+  const restart = () => new DevicePeerManager(gateway, repo)
+  const manager = restart()
+  const enroll = () => manager.enroll(userA, data, deviceA, key)
+  const revoke = () => manager.revoke(userA, data, deviceA)
+  const { peer } = await enroll()
+  return { gateway, repo, data, key, restart, enroll, revoke, peer }
+}
+
+test('removal failure is recoverable and blocks provisioning and sessions until verified', async () => {
+  const f = await isolated()
+  const remove = f.gateway.remove.bind(f.gateway)
+  f.gateway.remove = async () => { throw new Error('offline') }
+  await assert.rejects(f.revoke(), { code: 'revocation_pending' })
+  assert.equal(f.repo.attested, false)
+  assert.equal(f.repo.operation?.status, 'retryable')
+  assert.equal((await f.repo.getPeer(userA, deviceA))?.status, 'revoking')
+  const sessions = new DevicePeerSessionManager(f.gateway, f.repo)
+  await assert.rejects(sessions.start(userA, f.data, {
+    device_id: deviceA, idempotency_key: randomUUID(),
+  }))
+  await assert.rejects(f.enroll())
+  f.gateway.remove = remove
+  await f.restart().recover()
+  assert.equal((await f.repo.getPeer(userA, deviceA))?.status, 'revoked')
+  assert.equal((await f.revoke()).id, f.peer.id)
+  assert.equal((await f.gateway.inventory()).live.length, 0)
+})
+
+test('a failed intent cannot mutate the gateway and a failed SQL read cannot restore access', async () => {
+  const f = await isolated()
+  f.repo.beginRevocation = async () => { throw new Error('database unavailable') }
+  await assert.rejects(f.revoke())
+  assert.equal((await f.gateway.inventory()).live.length, 1)
+  await f.gateway.detach(f.key)
+  const read = f.repo.authorizations.bind(f.repo)
+  f.repo.authorizations = async () => { throw new Error('database unavailable') }
+  await assert.rejects(f.restart().recover())
+  assert.equal((await f.gateway.inventory()).live.length, 0)
+  f.repo.authorizations = read
+  await f.restart().recover()
+  assert.equal((await f.gateway.inventory()).live.length, 1)
+  f.repo.peers.clear()
+  await f.restart().recover()
+  assert.equal((await f.gateway.inventory()).live.length, 0)
+})
+
+test('revoked and revoking keys cannot be restored from stale files', async () => {
+  const f = await isolated()
+  await f.revoke()
+  const stored = f.gateway.peers.get(deviceA)!
+  stored.status = 'active'
+  stored.interfaceLoaded = true
+  await f.restart().recover()
+  assert.equal(stored.interfaceLoaded, false)
+  await f.restart().recover()
+  assert.equal(stored.interfaceLoaded, false)
+})
+
+test('a key that reappears after attestation blocks finalization', async () => {
+  const f = await isolated()
+  f.repo.attest = async () => {
+    f.repo.attested = true
+    f.gateway.peers.get(deviceA)!.interfaceLoaded = true
+  }
+  await assert.rejects(f.revoke(), { code: 'revocation_pending' })
+  assert.equal((await f.repo.getPeer(userA, deviceA))?.status, 'revoking')
+  assert.equal(f.repo.operation?.status, 'retryable')
+})
+
+test('a stale target revision cannot remove a peer or supply an attestation', async () => {
+  const f = await isolated()
+  const targets = f.repo.targets.bind(f.repo)
+  f.repo.targets = async op => (await targets(op)).map(row => ({ ...row, scope_revision: 0 }))
+  await assert.rejects(f.revoke())
+  assert.equal(f.repo.attested, false)
+  assert.equal((await f.gateway.inventory()).live.length, 1)
 })

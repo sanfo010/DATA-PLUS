@@ -1,9 +1,9 @@
-import { randomUUID } from 'node:crypto'
+import { requirePermission } from './wireguard-revocations.js'
 import type { UserDataService } from './contracts.js'
 import { ApiError, notFound } from './errors.js'
 import type { DeviceWireGuardGateway } from './gateway-wsl-devices.js'
 import type {
-  LabRepository,
+  DeviceRepository,
   LabSessionStatus,
   PersistentLabSession,
 } from './lab-contracts.js'
@@ -47,37 +47,57 @@ function freshHandshake(session: PersistentLabSession, handshakeAt: string | nul
 }
 
 export class DevicePeerSessionManager {
-  private readonly initialized: Promise<void>
+  private initialized?: Promise<void>
   private operation: Promise<void> = Promise.resolve()
 
   constructor(
-    private readonly gateway: DeviceWireGuardGateway,
-    private readonly repository: LabRepository,
+    private readonly gateway: Pick<DeviceWireGuardGateway, 'getDeviceStatus'>,
+    private readonly repository: DeviceRepository,
   ) {
-    this.initialized = this.restoreSessions()
+    this.initialized = this.restoreSessions().catch(() => { this.initialized = undefined })
+  }
+
+  private async ready() {
+    await this.initialized
+    if (!this.initialized) {
+      await this.restoreSessions()
+      this.initialized = Promise.resolve()
+    }
   }
 
   async start(userId: string, data: UserDataService, input: unknown): Promise<DevicePeerSession> {
-    await this.initialized
+    await this.ready()
     const body = this.validateStartBody(input)
     return this.exclusive(async () => {
-      const previous = await this.repository.findLabSessionByIdempotency(
-        userId,
-        body.idempotency_key,
-      )
-      if (previous) {
-        if (previous.device_id !== body.device_id || previous.gateway_mode !== 'device_peer') {
-          throw new ApiError(409, 'Idempotency key was already used for another session.', 'conflict')
-        }
-        return this.toPublicSession(await this.refresh(previous))
-      }
-
       const device = (await data.listDevices(userId)).find(
         (item) => item.id === body.device_id && item.status === 'active',
       )
       if (!device) throw notFound('Active account device not found.')
       const peer = await this.repository.getPeer(userId, body.device_id)
       if (!peer || peer.status !== 'active') throw notFound('Active WireGuard peer not found for this device.')
+
+      const observed = await this.gateway.getDeviceStatus(body.device_id)
+      if (
+        !observed?.serverPublicKey
+        || observed.status !== 'active'
+        || !observed.interfaceLoaded
+        || observed.publicKey !== peer.public_key
+        || observed.assignedIp !== peer.assigned_ip
+      ) {
+        throw new ApiError(503, 'The enrolled WireGuard peer is not available at the gateway.', 'device_peer_unavailable')
+      }
+
+      await requirePermission(this.repository, peer, observed.serverPublicKey)
+      const previous = await this.repository.findLabSessionByIdempotency(
+        userId,
+        body.idempotency_key,
+      )
+      if (previous) {
+        if (previous.device_id !== body.device_id || previous.gateway_mode !== 'device_peer' || previous.peer_id !== peer.id) {
+          throw new ApiError(409, 'Idempotency key was already used for another session.', 'conflict')
+        }
+        return this.toPublicSession(await this.refresh(previous))
+      }
 
       const sharedLabSessions = await this.repository.getOpenLabSessions('shared_lab')
       if (sharedLabSessions.some((session) => session.device_id === body.device_id)) {
@@ -93,43 +113,23 @@ export class DevicePeerSessionManager {
         return this.toPublicSession(await this.refresh(existing))
       }
 
-      const observed = await this.gateway.getDeviceStatus(body.device_id)
-      if (
-        !observed
-        || observed.status !== 'active'
-        || !observed.interfaceLoaded
-        || observed.publicKey !== peer.public_key
-      ) {
-        throw new ApiError(503, 'The enrolled WireGuard peer is not available at the gateway.', 'device_peer_unavailable')
+      const session = await this.repository.beginDeviceSession(peer, body.idempotency_key)
+      if (session.user_id !== userId || session.device_id !== body.device_id || session.peer_id !== peer.id
+        || session.gateway_mode !== 'device_peer' || session.idempotency_key !== body.idempotency_key) {
+        throw new ApiError(409, 'Session identity mismatch.', 'conflict')
       }
-
-      const now = new Date().toISOString()
-      const session: PersistentLabSession = {
-        id: randomUUID(),
-        user_id: userId,
-        device_id: body.device_id,
-        peer_id: peer.id,
-        gateway_mode: 'device_peer',
-        idempotency_key: body.idempotency_key,
-        status: 'connecting',
-        baseline_rx_bytes: observed.rxBytes ?? '0',
-        baseline_tx_bytes: observed.txBytes ?? '0',
-        rx_bytes: '0',
-        tx_bytes: '0',
-        last_handshake_at: null,
-        last_observed_at: now,
-        created_at: now,
-        updated_at: now,
-        started_at: null,
-        stopped_at: null,
+      if (session.status === 'connecting' && !session.last_observed_at) {
+        session.baseline_rx_bytes = observed.rxBytes ?? '0'
+        session.baseline_tx_bytes = observed.txBytes ?? '0'
+        session.last_observed_at = new Date().toISOString()
+        await this.repository.updateLabSession(session)
       }
-      await this.repository.createLabSession(session)
       return this.toPublicSession(session)
     })
   }
 
   async get(userId: string, sessionId: string): Promise<DevicePeerSession> {
-    await this.initialized
+    await this.ready()
     assertUuid(sessionId, 'sessionId')
     return this.exclusive(async () => {
       const session = await this.requireOwnedSession(userId, sessionId)
@@ -138,7 +138,7 @@ export class DevicePeerSessionManager {
   }
 
   async stop(userId: string, sessionId: string): Promise<DevicePeerSession> {
-    await this.initialized
+    await this.ready()
     assertUuid(sessionId, 'sessionId')
     return this.exclusive(async () => {
       const session = await this.requireOwnedSession(userId, sessionId)
@@ -159,23 +159,6 @@ export class DevicePeerSessionManager {
       }
       await this.repository.updateLabSession(stopped)
       return this.toPublicSession(stopped)
-    })
-  }
-
-  async stopForDevice(userId: string, deviceId: string): Promise<void> {
-    await this.initialized
-    await this.exclusive(async () => {
-      const sessions = await this.repository.getOpenLabSessions('device_peer')
-      const now = new Date().toISOString()
-      for (const session of sessions) {
-        if (session.user_id !== userId || session.device_id !== deviceId) continue
-        await this.repository.updateLabSession({
-          ...session,
-          status: 'stopped',
-          stopped_at: now,
-          updated_at: now,
-        })
-      }
     })
   }
 
@@ -205,15 +188,18 @@ export class DevicePeerSessionManager {
         this.repository.getPeer(session.user_id, session.device_id),
         this.gateway.getDeviceStatus(session.device_id),
       ])
+      if (peer?.status === 'revoking') return { ...session, status: 'interrupted' }
       if (
         peer
         && peer.id === session.peer_id
         && peer.status === 'active'
-        && observed
+        && observed?.serverPublicKey
         && observed.status === 'active'
         && observed.interfaceLoaded
         && observed.publicKey === peer.public_key
+        && observed.assignedIp === peer.assigned_ip
       ) {
+        await requirePermission(this.repository, peer, observed.serverPublicKey)
         handshakeAt = observed.handshakeAt
         if (freshHandshake(session, handshakeAt)) {
           status = session.status === 'stopping' ? 'stopping' : 'connected'

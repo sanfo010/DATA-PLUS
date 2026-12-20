@@ -9,6 +9,7 @@
     "start:backend": "node --env-file-if-exists=.env.server.local .server-dist/index.js",
     "build": "node scripts/build.mjs",
     "test:backend": "node --import tsx --test server/test/api.test.ts server/test/supabase-auth.test.ts server/test/gateway.test.ts server/test/lab.test.ts server/test/device-peers.test.ts server/test/device-peer-sessions.test.ts server/test/lab-persistence.test.ts server/test/config.test.ts server/test/wsl-device-peers.integration.test.ts",
+    "test:phase9:local": "node scripts/test-phase9-revocation-local.mjs",
     "test:phase9:device-peer-staging": "node scripts/test-phase9-device-peer-persistence.mjs",
     "test:wsl-lab": "node --import tsx --test server/test/wsl-lab.integration.test.ts",
     "test:wsl-device-peers": "set DATAPLUS_WG_DEVICE_INTEGRATION_TEST=1&& node --import tsx --test server/test/wsl-device-peers.integration.test.ts",

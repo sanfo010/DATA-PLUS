@@ -54,13 +54,24 @@ export class LabSessionManager {
   private activeSessionId: string | null = null
   private operation: Promise<void> = Promise.resolve()
 
-  private readonly initialized: Promise<void>
+  private initialized?: Promise<void>
 
   constructor(
     private readonly gateway: WireGuardGateway,
     private readonly repository?: LabRepository,
+    private readonly withAuthorization?: (
+      userId: string, deviceId: string, start: () => Promise<LabSession>,
+    ) => Promise<LabSession>,
   ) {
-    this.initialized = this.restoreSessions()
+    this.initialized = this.restoreSessions().catch(() => { this.initialized = undefined })
+  }
+
+  private async ready() {
+    await this.initialized
+    if (!this.initialized) {
+      await this.restoreSessions()
+      this.initialized = Promise.resolve()
+    }
   }
 
   async checkGateway(): Promise<GatewayObservation> {
@@ -87,12 +98,12 @@ export class LabSessionManager {
     data: UserDataService,
     input: unknown,
   ): Promise<LabSession> {
-    await this.initialized
+    await this.ready()
     const body = this.validateStartBody(input)
-    return this.exclusive(async () => {
+    const start = () => this.exclusive(async () => {
       const persisted = await this.repository?.findLabSessionByIdempotency(userId, body.idempotency_key)
       if (persisted) {
-        if (persisted.device_id !== body.device_id) {
+        if (persisted.device_id !== body.device_id || persisted.gateway_mode !== 'shared_lab') {
           throw new ApiError(409, 'Idempotency key was already used for another device.', 'conflict')
         }
         const restored = this.restoreState(persisted)
@@ -199,10 +210,11 @@ export class LabSessionManager {
         throw error
       }
     })
+    return this.withAuthorization ? this.withAuthorization(userId, body.device_id, start) : start()
   }
 
   async get(userId: string, sessionId: string): Promise<LabSession> {
-    await this.initialized
+    await this.ready()
     assertUuid(sessionId, 'sessionId')
     return this.exclusive(async () => {
       const state = this.sessions.get(sessionId)
@@ -212,7 +224,7 @@ export class LabSessionManager {
   }
 
   async current(userId: string): Promise<LabSession | null> {
-    await this.initialized
+    await this.ready()
     return this.exclusive(async () => {
       if (!this.activeSessionId) return null
       const state = this.sessions.get(this.activeSessionId)
@@ -222,7 +234,7 @@ export class LabSessionManager {
   }
 
   async reconcile(userId: string): Promise<LabSession[]> {
-    await this.initialized
+    await this.ready()
     return this.exclusive(async () => {
       const owned = [...this.sessions.values()].filter((state) => state.session.user_id === userId)
       const reconciled: LabSession[] = []
@@ -232,7 +244,7 @@ export class LabSessionManager {
   }
 
   async stop(userId: string, sessionId: string): Promise<LabSession> {
-    await this.initialized
+    await this.ready()
     assertUuid(sessionId, 'sessionId')
     return this.exclusive(async () => {
       const state = this.sessions.get(sessionId)
@@ -242,7 +254,7 @@ export class LabSessionManager {
   }
 
   async revokeDevice(userId: string, deviceId: string): Promise<void> {
-    await this.initialized
+    await this.ready()
     return this.exclusive(async () => {
       if (!this.activeSessionId) return
       const state = this.sessions.get(this.activeSessionId)
@@ -252,28 +264,45 @@ export class LabSessionManager {
     })
   }
 
-  private async stopState(state: SessionState): Promise<LabSession> {
+  async stopForRevocation(userId: string, deviceId: string, persisted?: PersistentLabSession) {
+    // A pending saga may have blocked ordinary session restoration. SQL owns
+    // the final transition to stopped, even after a crash between the two removals.
+    await this.initialized
+    await this.exclusive(async () => {
+      const current = this.activeSessionId ? this.sessions.get(this.activeSessionId) : undefined
+      if (persisted && (persisted.user_id !== userId || persisted.device_id !== deviceId
+        || persisted.gateway_mode !== 'shared_lab' || (current && current.session.id !== persisted.id))) {
+        throw new ApiError(409, 'Shared lab session ownership conflict.', 'lab_reconciliation_required')
+      }
+      const state = persisted ? this.restoreState(persisted) : current
+      if (!state || state.session.user_id !== userId || state.session.device_id !== deviceId) return
+      await this.stopState(state, false)
+      this.sessions.set(state.session.id, state)
+    })
+  }
+
+  private async stopState(state: SessionState, persist = true): Promise<LabSession> {
     const sessionId = state.session.id
     if (state.session.status === 'stopped') return this.copy(state.session)
     state.session.status = 'stopping'
-    await this.save(state)
+    if (persist) await this.save(state)
     try {
       const finalTraffic = await this.gateway.getSessionStatus(sessionId)
       this.applyObservation(state, finalTraffic)
-      await this.gateway.stopSession(sessionId)
+      if (finalTraffic.status !== 'stopped') await this.gateway.stopSession(sessionId)
       const observation = await this.gateway.getSessionStatus(sessionId)
-      if (observation.status !== 'stopped') {
+      if (!observation.available || observation.status !== 'stopped') {
         throw new ApiError(503, 'The gateway has not confirmed that the tunnel stopped.', 'gateway_stop_unconfirmed')
       }
       state.session.observed_at = observation.observedAt
       state.session.status = 'stopped'
       state.session.stopped_at = observation.observedAt
       if (this.activeSessionId === sessionId) this.activeSessionId = null
-      await this.save(state)
+      if (persist) await this.save(state)
       return this.copy(state.session)
     } catch (error) {
       state.session.status = 'interrupted'
-      await this.save(state)
+      if (persist) await this.save(state)
       throw error
     }
   }

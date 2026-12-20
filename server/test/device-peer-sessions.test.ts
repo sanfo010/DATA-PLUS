@@ -3,13 +3,8 @@ import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import type { DeviceRecord, UserDataService } from '../src/contracts.js'
 import { DevicePeerSessionManager } from '../src/device-peer-sessions.js'
-import type { DeviceWireGuardGateway, LocalWireGuardPeer } from '../src/gateway-wsl-devices.js'
-import type {
-  LabRepository,
-  NewWireGuardDevicePeer,
-  PersistentLabSession,
-  WireGuardDevicePeer,
-} from '../src/lab-contracts.js'
+import type { LocalWireGuardPeer } from '../src/gateway-wsl-devices.js'
+import { MemoryDevices } from './support/device-repository.js'
 
 const userId = '00000000-0000-4000-8000-000000000001'
 const deviceId = '10000000-0000-4000-8000-000000000001'
@@ -19,11 +14,9 @@ const secondPeerId = '20000000-0000-4000-8000-000000000002'
 const publicKey = Buffer.alloc(32, 7).toString('base64')
 const secondPublicKey = Buffer.alloc(32, 9).toString('base64')
 
-class PeerRepository implements LabRepository {
-  readonly peers = new Map<string, WireGuardDevicePeer>()
-  readonly sessions = new Map<string, PersistentLabSession>()
-
+class PeerRepository extends MemoryDevices {
   constructor() {
+    super()
     this.peers.set(deviceId, {
       id: peerId,
       user_id: userId,
@@ -48,39 +41,9 @@ class PeerRepository implements LabRepository {
     })
   }
 
-  async createPeer(_peer: NewWireGuardDevicePeer): Promise<WireGuardDevicePeer> {
-    throw new Error('not used')
-  }
-  async getPeer(ownerId: string, id: string) {
-    const peer = this.peers.get(id)
-    return peer?.user_id === ownerId ? peer : null
-  }
-  async listPeers() { return [] }
-  async revokePeer() { return null }
-  async findLabSessionByIdempotency(ownerId: string, key: string) {
-    return [...this.sessions.values()].find(
-      (session) => session.user_id === ownerId && session.idempotency_key === key,
-    ) ?? null
-  }
-  async getLabSession(ownerId: string, id: string) {
-    const session = this.sessions.get(id)
-    return session?.user_id === ownerId ? session : null
-  }
-  async createLabSession(session: PersistentLabSession) {
-    this.sessions.set(session.id, { ...session })
-  }
-  async updateLabSession(session: PersistentLabSession) {
-    this.sessions.set(session.id, { ...session })
-  }
-  async getOpenLabSessions(mode: PersistentLabSession['gateway_mode']) {
-    return [...this.sessions.values()].filter(
-      (session) => session.gateway_mode === mode
-        && !['stopped', 'failed'].includes(session.status),
-    )
-  }
 }
 
-class PeerGateway implements DeviceWireGuardGateway {
+class PeerGateway {
   peer: LocalWireGuardPeer = {
     deviceId,
     publicKey,
@@ -100,11 +63,9 @@ class PeerGateway implements DeviceWireGuardGateway {
     publicKey: secondPublicKey,
     assignedIp: '10.78.0.11',
   }
-  async enrollPublicKey() { return this.peer }
   async getDeviceStatus(id: string) {
     return id === secondDeviceId ? this.secondPeer : this.peer
   }
-  async revokeDevice() {}
 }
 
 const data: UserDataService = {

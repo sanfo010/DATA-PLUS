@@ -58,10 +58,9 @@ users' session IDs are hidden as `404`, and an untracked active interface
 blocks a new start. Lab sessions are in memory by default and are lost when
 the backend restarts.
 
-Revoking an account device first stops an active shared-lab session owned by
-that device, revokes its individual `wgdpdev0` peer when the device-peer
-feature is enabled, and then invokes the existing owner-scoped Supabase
-revocation. The historical shared WSL lab client remains a shared internal
+Revoking an account device stops its active shared-lab session and revokes
+its individual `wgdpdev0` peers when the device-peer feature is enabled.
+The owner-scoped Supabase call then confirms the completed device revocation. The historical shared WSL lab client remains a shared internal
 test peer; it is not the per-account device identity. Stopping that old lab
 interface leaves its protected test key files for the next local run.
 
@@ -72,8 +71,9 @@ The separate `DATAPLUS_WG_DEVICES_ENABLED=1` opt-in uses
 its own WireGuard identity and sends only its public key. The gateway stores
 public peer metadata under `/root/dataplus-lab/devices` with directories mode
 `0700`; it never generates or stores an individual device's private key.
-Supabase stores only the public key, allocated private-range address, status
-and key version. The server key and the historical shared-lab test keys remain
+Supabase stores the public key, allocated private-range address, status,
+key version and gateway public-key fingerprint for new peers. The server key
+and the historical shared-lab test keys remain
 separate; the original shared lab interface and scripts are unchanged.
 
 Peer routes always verify the Supabase bearer identity and resolve the device
@@ -85,7 +85,7 @@ kept on the native device. The web configuration endpoint returns `501
 native_enrollment_required`; no private configuration is served. Revoked keys
 cannot be silently regenerated; rotation remains a future operation.
 
-For the shared lab only, `DATAPLUS_WG_SESSION_PERSISTENCE=1` persists session
+For the shared lab and device peers, `DATAPLUS_WG_SESSION_PERSISTENCE=1` persists session
 metadata and known counters in `vpn_lab_sessions`. It requires
 `DATAPLUS_WG_LAB_ENABLED=1`, `SUPABASE_SERVICE_ROLE_KEY`, and the additive phase
 9.1 migration. On backend startup the manager reloads open sessions and marks
@@ -94,6 +94,43 @@ proof is reconciled as `interrupted`. Counter baselines are rebased after a
 restart, preserving known totals without counting the same gateway bytes
 twice. Multiple persisted open shared-lab sessions cause a visible
 reconciliation error; peers are never deleted automatically.
+
+### Phase 9 durable revocation
+
+The device backend requires both the revocation saga migration and
+`20261220083342_wireguard_gateway_inventory.sql`. This lab uses a single
+dedicated Ubuntu WSL gateway, `wgdpdev0`. Its persistent server key is part
+of its identity. Keep this key across restarts. Do not share a database
+between independent gateways or put unrelated peers on this interface.
+
+Peer and device revocation use separate idempotent requests. SQL records the
+intent and blocks new sessions. The worker reads the leased V2 target list,
+verifies the live server key against the saved server key, and compares
+`wg show` peers and allowed IPs with the SQL inventory. It removes the keys,
+checks their absence, records one attestation per target, and checks again
+before asking SQL to finalize. SQL closes the affected sessions.
+
+The API entry point retries recovery at startup and 15 seconds after each
+pass. Standalone gateway setup loads no peers. Automatic restoration requires
+a matching device, public key, IP, pinned gateway, active SQL authorization
+and non-revoked local metadata. Pre-migration peers without a fingerprint
+are never automatically restored. Their revocation requires matching local
+or live evidence on the configured lab gateway. A missing or conflicting
+identity may require operator review.
+
+On HTTP 503, keep the original device and key. Retry the same revocation
+after the gateway and database recover. On `revocation_manual_review`, check
+the SQL targets, WSL server identity and inventory before using the existing
+operator review process. Never force a status update or delete a reservation.
+
+Run `npm run test:backend` for isolated unit tests. For SQL integration, use
+a disposable local Supabase stack with these migrations and CLI 3.6.0, then
+run `npm run test:phase9:local -- /path/to/local-stack` from this repository.
+The path is the project directory containing the stack's `supabase/` folder.
+The suite creates test accounts, consumes IP reservations and processes the
+local queue with a simulated gateway. Use a fresh stack with no other workers.
+The separate Windows test `npm run test:wsl-device-peers` needs an empty,
+isolated Ubuntu WSL lab with WireGuard installed.
 
 These features are local-lab-only and refused in production. The API binds to
 `127.0.0.1` when the shared or device gateway is enabled. No real Internet,

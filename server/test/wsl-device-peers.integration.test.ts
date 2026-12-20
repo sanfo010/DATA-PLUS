@@ -27,11 +27,17 @@ test('WSL enrolls distinct native device peers and revokes only the selected pee
       gatewayWasPresent = false
     }
 
-    await gateway.ensureReady()
     const publicKeyOne = Buffer.alloc(32, 21).toString('base64')
     const publicKeyTwo = Buffer.alloc(32, 22).toString('base64')
-    const first = await gateway.enrollPublicKey(one, publicKeyOne)
-    const second = await gateway.enrollPublicKey(two, publicKeyTwo)
+    await gateway.exclusive(async locked => {
+      await locked.setup()
+      const { live, stored } = await locked.inventory()
+      assert.equal(live.length + stored.length, 0, 'Use an isolated empty WSL laboratory')
+      await locked.enroll(one, publicKeyOne, '10.78.0.10')
+      await locked.enroll(two, publicKeyTwo, '10.78.0.11')
+    })
+    const first = (await gateway.getDeviceStatus(one))!
+    const second = (await gateway.getDeviceStatus(two))!
     assert.notEqual(first.publicKey, second.publicKey)
     assert.notEqual(first.assignedIp, second.assignedIp)
     assert.equal(first.status, 'active')
@@ -56,9 +62,21 @@ test('WSL enrolls distinct native device peers and revokes only the selected pee
       })(), false)
     }
 
-    await gateway.revokeDevice(one)
+    await gateway.exclusive(async locked => {
+      await locked.remove(one, publicKeyOne)
+      assert.deepEqual((await locked.inventory()).live.map(p => p.publicKey), [publicKeyTwo])
+    })
     assert.equal((await gateway.getDeviceStatus(one))?.status, 'revoked')
     assert.equal((await gateway.getDeviceStatus(two))?.status, 'active')
+    if (!gatewayWasPresent) {
+      await execFileAsync('wsl.exe', [
+        '--distribution', 'Ubuntu', '--user', 'root', '--', 'bash', `${scriptDir}/stop-wg-device-gateway.sh`,
+      ], { windowsHide: true })
+      await gateway.exclusive(async locked => {
+        await locked.resume()
+        assert.deepEqual((await locked.inventory()).live, [], 'Files alone must not restore either key')
+      })
+    }
   } finally {
     for (const id of [one, two]) {
       await execFileAsync('wsl.exe', [

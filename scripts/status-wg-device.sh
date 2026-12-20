@@ -25,8 +25,7 @@ handshake=0
 interface_loaded=0
 rx_bytes=unavailable
 tx_bytes=unavailable
-if [[ "$status" == active ]] \
-  && ip link show dev wgdpdev0 >/dev/null 2>&1 \
+if ip link show dev wgdpdev0 >/dev/null 2>&1 \
   && wg show wgdpdev0 peers | grep -Fxq "$public_key"; then
   interface_loaded=1
   handshake="$(wg show wgdpdev0 latest-handshakes | awk -v key="$public_key" '$1 == key { print $2 }')"

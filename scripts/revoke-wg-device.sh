@@ -9,21 +9,13 @@ fi
 
 LAB=/root/dataplus-lab/devices
 PEER_DIR="$LAB/peers/$DEVICE_ID"
-if [[ ! -d "$LAB/peers" ]]; then
-  echo "found=0"
-  exit 0
-fi
-exec 9>"$LAB/peers.lock"
+[[ /proc/$$/fd/9 -ef "$LAB/peers.lock" ]] || exit 2
 flock -x 9
-if [[ ! -s "$PEER_DIR/public.key" ]]; then
-  echo "found=0"
-  exit 0
+key="${2:-}"
+[[ "$key" =~ ^[A-Za-z0-9+/]{43}=$ ]] || exit 3
+# Use the immutable target even if the device directory is missing or historical.
+wg set wgdpdev0 peer "$key" remove
+if [[ -s "$PEER_DIR/public.key" && "$(cat "$PEER_DIR/public.key")" == "$key" ]]; then
+  umask 077
+  date -u +%Y-%m-%dT%H:%M:%SZ > "$PEER_DIR/revoked"
 fi
-
-public_key="$(cat "$PEER_DIR/public.key")"
-if ip link show dev wgdpdev0 >/dev/null 2>&1; then
-  wg set wgdpdev0 peer "$public_key" remove
-fi
-date -u +%Y-%m-%dT%H:%M:%SZ > "$PEER_DIR/revoked"
-chmod 600 "$PEER_DIR/revoked"
-echo "revoked=1"

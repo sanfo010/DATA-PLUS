@@ -55,8 +55,10 @@ jobs:
 
       - name: Run the guarded saga SQL test
         shell: bash
+        env:
+          PGPASSWORD: postgres
         run: |
-          PGOPTIONS="-c dataplus.local_sql_test=enabled" \
-            psql "postgresql://postgres:postgres@127.0.0.1:54322/postgres" \
+          PGOPTIONS="-c dataplus.local_sql_test=enabled -c dataplus.local_sql_test_password=$PGPASSWORD" \
+            psql "postgresql://postgres@127.0.0.1:54322/postgres" \
               --set ON_ERROR_STOP=1 \
               --file supabase/tests/wireguard_peer_revocation_saga.test.sql
