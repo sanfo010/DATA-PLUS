@@ -24,9 +24,14 @@ export interface TrafficLab {
 function localConfig() {
   const cwd = process.env.PHASE9_STACK
   if (!cwd) throw new Error('Missing disposable stack directory.')
-  const status = spawnSync('supabase', ['status', '--env'], { cwd, encoding: 'utf8' })
+  const status = spawnSync('supabase', ['status', '--env', '--output-format', 'json'], { cwd, encoding: 'utf8' })
   if (status.status !== 0) throw new Error('Supabase local status failed.')
-  const stack = JSON.parse(status.stdout)
+  let stack
+  try {
+    stack = JSON.parse(status.stdout)
+  } catch {
+    throw new Error('Cannot read local Supabase CLI status.')
+  }
   if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(stack.API_URL)
     || new URL(stack.DB_URL).hostname !== '127.0.0.1' || !stack.ANON_KEY || !stack.SERVICE_ROLE_KEY) {
     throw new Error('Only the local Supabase stack is supported.')

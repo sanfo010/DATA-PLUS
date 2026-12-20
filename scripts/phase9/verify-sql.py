@@ -7,7 +7,8 @@ from urllib.parse import unquote, urlsplit
 
 project = Path(os.environ["PHASE9_STACK"]).resolve(strict=True)
 status = subprocess.run(
-    ["supabase", "status", "--env"], cwd=project, check=True, capture_output=True
+    ["supabase", "status", "--env", "--output-format", "json"],
+    cwd=project, check=True, capture_output=True,
 )
 db = urlsplit(json.loads(status.stdout)["DB_URL"])
 if (db.hostname != "127.0.0.1" or db.path != "/postgres" or db.username != "postgres"

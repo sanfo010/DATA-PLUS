@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { resolve } from 'node:path'
 
 // Supabase CLI 3.6. Do not load application .env files or accept remote credentials.
-const status = spawnSync('supabase', ['status', '--env'], {
+const status = spawnSync('supabase', ['status', '--env', '--output-format', 'json'], {
   cwd: resolve(process.argv[2] ?? '.'), encoding: 'utf8',
 })
 if (status.status !== 0) throw new Error('Start a disposable local Supabase stack with the DataPlus migrations.')
