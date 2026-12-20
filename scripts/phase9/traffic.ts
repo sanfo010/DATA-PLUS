@@ -46,8 +46,16 @@ function localConfig() {
 function gateway({ bash, scripts }: Control): DeviceWireGuardGateway {
   const [executable, ...args] = bash
   return {
-    exclusive<T>(work: (locked: LockedGateway) => Promise<T>) {
-      return withGatewayControl(spawn(executable, [...args, scripts + '/wg-device-control.sh']), work)
+    async exclusive<T>(work: (locked: LockedGateway) => Promise<T>) {
+      const child = spawn(executable, [...args, scripts + '/wg-device-control.sh'])
+      const closed = new Promise<number | null>(resolve => child.once('close', resolve))
+      try {
+        return await withGatewayControl(child, work)
+      } finally {
+        // A synchronous probe, restart or worker would otherwise block Node from
+        // delivering stdin EOF to the controller that still holds peers.lock.
+        assert.equal(await closed, 0, 'Gateway controller did not close cleanly')
+      }
     },
     async getDeviceStatus(id) {
       const status = spawnSync(executable, [...args, scripts + '/status-wg-device.sh', id], { encoding: 'utf8' })
