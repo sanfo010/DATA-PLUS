@@ -1,4 +1,5 @@
 import './style.css'
+import { formatBytes, formatExactBytes, labHasRecentHandshake, sessionHasProof } from './traffic-volume'
 import { createClient, type Session, type SupabaseClient } from '@supabase/supabase-js'
 
 type Screen = 'home' | 'wallet' | 'activity' | 'profile' | 'reserve' | 'reserve-confirm' | 'activate' | 'activation-settings' | 'devices' | 'sessions' | 'settings' | 'notifications' | 'help' | 'terms'
@@ -926,7 +927,7 @@ const backendErrorPanel = (message: string, action: string) => `
 const devicesScreen = () => `
   <section class="page backend-page devices-page">
     ${subpageHeader('Mes appareils', 'profile', 'reload-devices')}
-    <div class="demo-notice">${icon('shield', 16)} Registre de compte · aucune clé VPN enregistrée</div>
+    <div class="demo-notice">${icon('shield', 16)} Registre du compte · clés privées conservées sur les appareils</div>
     <p class="screen-intro">Gère les navigateurs et appareils associés à ton compte DataPlus.</p>
     ${deviceLoadError ? backendErrorPanel(deviceLoadError, 'reload-devices') : ''}
     ${devicesLoading ? `<div class="backend-loading"><span class="activation-spinner"></span><b>Chargement des appareils…</b></div>` : ''}
@@ -941,7 +942,7 @@ const devicesScreen = () => `
     ${!devicesLoading && !canRevokeDevice && accountDevices.some(d => d.status !== 'revoked')
       ? '<p class="screen-intro" role="status">Révocation indisponible. Vérifie le service WireGuard puis actualise la liste des appareils.</p>' : ''}
     <button class="primary full device-add" data-action="register-device" ${devicesLoading || deviceLoadError ? 'disabled' : ''}>${icon('plus', 19)} Enregistrer cet appareil</button>
-    <div class="help-card"><span class="row-icon">${icon('lock', 20)}</span><div><b>Limite de cette étape</b><p>Cette action inscrit un appareil dans le compte, mais ne prouve pas son identité cryptographique. Aucune clé privée/public WireGuard n’est créée ni stockée.</p></div></div>
+    <div class="help-card"><span class="row-icon">${icon('lock', 20)}</span><div><b>Limite de cette étape</b><p>Cette action inscrit un appareil dans le compte, mais ne prouve pas son identité cryptographique. Ce navigateur ne crée aucune clé WireGuard.</p></div></div>
   </section>`
 
 const sessionsScreen = () => {
@@ -949,10 +950,14 @@ const sessionsScreen = () => {
   return `
   <section class="page backend-page sessions-page">
     ${subpageHeader('Sessions DataPlus', 'profile', 'reload-sessions')}
-    <div class="demo-notice">${icon('help', 16)} Registre de contrôle · indépendant du laboratoire VPN</div>
-    <section class="lab-session-card">
+    ${!labSession && !labGatewayStatus?.available
+      ? `<div class="demo-notice" role="status">${icon('shield', 16)}
+          <span>${labLoading ? 'Vérification du laboratoire VPN…'
+            : escapeHtml(labError || 'Passerelle de test indisponible. Tu peux consulter tes sessions.')}</span>
+        </div>`
+      : `<section class="lab-session-card">
       <div class="demo-notice">${icon('shield', 16)} Laboratoire VPN — connexion de test uniquement</div>
-      <p>Un tunnel privé local est créé dans WSL pour valider la passerelle. L’appareil du compte autorise la demande; le pair réseau reste le client de test WSL. Aucun accès Internet ni débit du portefeuille n’est fourni.</p>
+      <p>Un tunnel privé local est créé dans WSL pour valider la passerelle. Le client de test WSL transporte le trafic du laboratoire. Aucun accès Internet ni débit du portefeuille n’est fourni.</p>
       <div class="lab-gateway-state"><span class="status-dot ${labGatewayStatus?.available ? 'available' : ''}"></span>
         ${labLoading ? 'Vérification de la passerelle…'
           : labGatewayStatus ? labGatewayStatus.available
@@ -962,10 +967,13 @@ const sessionsScreen = () => {
       </div>
       ${labError ? `<p class="lab-error" role="alert">${escapeHtml(labError)}</p>` : ''}
       ${labSession ? `<div class="lab-session-details">
-        <b>Session de laboratoire · ${escapeHtml(labSession.status)}</b>
-        <span>Reçus : ${escapeHtml(labSession.rx_bytes)} octets · envoyés : ${escapeHtml(labSession.tx_bytes)} octets</span>
-        <span>Total mesuré : ${escapeHtml(labSession.total_bytes)} octets</span>
-        <span>Dernier handshake : ${labSession.last_handshake_at ? formatDate(labSession.last_handshake_at) : 'aucun handshake récent'}</span>
+        <b>Session de laboratoire · ${labSession.status === 'connected'
+          ? labGatewayStatus?.available && labGatewayStatus.status === 'connected' && labHasRecentHandshake(labSession)
+            ? 'confirmée au dernier relevé' : 'état non vérifié'
+          : escapeHtml(sessionStatusLabel(labSession.status) || 'État inconnu')}</b>
+        <span>Passerelle · reçus ${formatExactBytes(labSession.rx_bytes)} · envoyés ${formatExactBytes(labSession.tx_bytes)}</span>
+        <span>Total mesuré · ${formatExactBytes(labSession.total_bytes)}</span>
+        <span>Dernier échange WireGuard · ${labSession.last_handshake_at && Number.isFinite(Date.parse(labSession.last_handshake_at)) ? formatDate(labSession.last_handshake_at) : 'non confirmé'}</span>
         <button class="secondary" data-action="refresh-lab" ${labLoading ? 'disabled' : ''}>${icon('refresh', 17)} Actualiser l’état réel</button>
         ${['connecting', 'connected', 'interrupted', 'stopping'].includes(labSession.status)
           ? `<button class="secondary session-stop" data-action="stop-lab-session" ${labLoading ? 'disabled' : ''}>${icon('close', 17)} Arrêter le tunnel de test</button>` : ''}
@@ -977,10 +985,10 @@ const sessionsScreen = () => {
       ${labGatewayStatus?.available && ['connected', 'interrupted'].includes(labGatewayStatus.status)
         ? `<p class="lab-error">Un tunnel non suivi par ce processus est actif. Arrête le laboratoire local avant de démarrer une autre session.</p>` : ''}
       <button class="primary full" data-action="start-lab-session" ${!activeDevices.length || devicesLoading || labLoading || !controlApiBase || !labGatewayStatus?.available || ['connected', 'interrupted'].includes(labGatewayStatus.status) ? 'disabled' : ''}>${icon('wifi', 18)} Démarrer une session de test</button>`}
-    </section>
+    </section>`}
     <div class="session-request-card">
       <span class="eyebrow">DEMANDE DE TEST</span>
-      <p>Crée une demande de session non autorisée pour vérifier les échanges backend. Elle réserve <b>0 octet</b> et ne démarre aucun VPN.</p>
+      <p>Teste la demande de session sans ouvrir de tunnel VPN. Elle réserve <b>0 octet</b>.</p>
       <label>Appareil
         <select data-session-device ${!activeDevices.length || devicesLoading || sessionsLoading ? 'disabled' : ''}>
           ${activeDevices.length ? activeDevices.map((device) => `<option value="${escapeHtml(device.id)}">${escapeHtml(device.device_name)}</option>`).join('') : '<option value="">Aucun appareil actif</option>'}
@@ -1003,12 +1011,12 @@ const sessionsScreen = () => {
             ${icon('chevron', 17)}
           </button>
           <div class="session-usage"><span>Réservé <b>${formatBytes(session.reserved_bytes)}</b></span><span>Consommé <b>${formatBytes(session.consumed_bytes)}</b></span><span>Restant <b>${formatBytes(session.remaining_bytes)}</b></span></div>
-          ${['requested', 'authorized', 'connecting', 'connected', 'interrupted'].includes(status)
+          ${['requested', 'authorized', 'connecting', 'connected', 'interrupted'].includes(session.status)
             ? `<button class="secondary session-stop" data-action="stop-session" data-session-id="${escapeHtml(session.id)}">${icon('close', 17)} Demander l’arrêt</button>` : ''}
         </article>`
       }).join('')}</div>`
       : `<div class="empty-state"><span>${icon('clock', 22)}</span><b>Aucune session</b><small>Les demandes de test apparaîtront ici avec leur statut serveur.</small></div>` : ''}
-    <div class="help-card"><span class="row-icon">${icon('shield', 20)}</span><div><b>Sessions DataPlus indépendantes</b><p>Le navigateur ne peut pas modifier leur statut. Une session DataPlus connectée exige une réservation et une preuve de passerelle liée à cette session; le laboratoire ci-dessus ne modifie pas ces enregistrements.</p></div></div>
+    <div class="help-card"><span class="row-icon">${icon('shield', 20)}</span><div><b>Sessions DataPlus indépendantes</b><p>Le navigateur ne peut pas modifier leur statut. Une connexion vérifiée exige une réservation et une confirmation de la passerelle. Le laboratoire ne débite aucun crédit.</p></div></div>
   </section>`
 }
 
@@ -1021,7 +1029,7 @@ const deviceStatusLabel = (status: DeviceRecord['status']) =>
   status === 'active' ? 'Actif' : status === 'inactive' ? 'Inactif' : 'Révoqué'
 
 const verifiedSessionStatus = (session: VpnSessionRecord): VpnSessionRecord['status'] =>
-  session.status === 'connected' && !session.gateway_verified_at ? 'failed' : session.status
+  session.status === 'connected' && !sessionHasProof(session) ? 'failed' : session.status
 
 const sessionStatusLabel = (status: VpnSessionRecord['status']) => ({
   requested: 'Demandée · non autorisée',
@@ -1033,14 +1041,6 @@ const sessionStatusLabel = (status: VpnSessionRecord['status']) => ({
   stopped: 'Arrêtée',
   failed: 'Échec ou preuve manquante',
 }[status])
-
-const formatBytes = (bytes: number) => {
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toLocaleString('fr-FR', { maximumFractionDigits: 1 })} Ko`
-  const gb = bytes / (1024 * 1024 * 1024)
-  return gb >= 1
-    ? `${gb.toLocaleString('fr-FR', { maximumFractionDigits: 2 })} Go`
-    : `${(bytes / (1024 * 1024)).toLocaleString('fr-FR', { maximumFractionDigits: 1 })} Mo`
-}
 
 const settingsScreen = () => `
   <section class="page settings-page">
@@ -1888,7 +1888,7 @@ const showControlSessionDetail = (sessionId: string) => {
   const status = verifiedSessionStatus(session)
   openModal(
     'Détails de la session',
-    `État : ${sessionStatusLabel(status)}\nCréée : ${formatDate(session.created_at)}\nRéservé : ${formatBytes(session.reserved_bytes)}\nConsommé : ${formatBytes(session.consumed_bytes)}\nRestant : ${formatBytes(session.remaining_bytes)}${session.started_at ? `\nDémarrée : ${formatDate(session.started_at)}` : ''}${session.stopped_at ? `\nArrêtée : ${formatDate(session.stopped_at)}` : ''}\n\n${session.gateway_verified_at ? 'La passerelle a enregistré une vérification.' : 'Aucune preuve de connexion réseau enregistrée.'}`,
+    `État : ${sessionStatusLabel(status)}\nCréée : ${formatDate(session.created_at)}\nRéservé : ${formatExactBytes(session.reserved_bytes)}\nConsommé : ${formatExactBytes(session.consumed_bytes)}\nRestant : ${formatExactBytes(session.remaining_bytes)}${session.started_at ? `\nDémarrée : ${formatDate(session.started_at)}` : ''}${session.stopped_at ? `\nArrêtée : ${formatDate(session.stopped_at)}` : ''}\n\n${sessionHasProof(session) ? 'La passerelle a enregistré une vérification.' : 'Aucune preuve de connexion réseau enregistrée.'}`,
     'Fermer',
   )
 }

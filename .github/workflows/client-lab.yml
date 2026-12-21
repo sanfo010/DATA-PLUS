@@ -1,0 +1,43 @@
+name: Client network safety lab
+on:
+  push:
+    branches: [lab/client-network-safety]
+    paths:
+      - "mobile/**"
+      - "src/**"
+      - "test/**"
+      - "package*.json"
+      - ".github/workflows/client-lab.yml"
+permissions:
+  contents: read
+jobs:
+  clients:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Session counters and web build
+        run: |
+          npm ci --no-fund --no-audit
+          npm run test:web
+          npm run build
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          flutter-version: "3.44.4"
+          channel: stable
+          cache: false
+      - name: Mobile policy, session widgets and wg pubkey
+        working-directory: mobile
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wireguard-tools
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub
+          flutter test --no-pub --reporter expanded

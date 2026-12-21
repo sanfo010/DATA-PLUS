@@ -8,6 +8,7 @@
     "dev:backend": "node --env-file-if-exists=.env.server.local --import tsx --watch server/src/index.ts",
     "start:backend": "node --env-file-if-exists=.env.server.local .server-dist/index.js",
     "build": "node scripts/build.mjs",
+    "test:web": "node --import tsx --test test/traffic-volume.test.ts",
     "test:backend": "node --import tsx --test server/test/api.test.ts server/test/supabase-auth.test.ts server/test/gateway.test.ts server/test/lab.test.ts server/test/device-peers.test.ts server/test/device-peer-sessions.test.ts server/test/lab-persistence.test.ts server/test/config.test.ts server/test/wsl-device-peers.integration.test.ts",
     "test:phase9:local": "node scripts/test-phase9-revocation-local.mjs",
     "test:phase9:device-peer-staging": "node scripts/test-phase9-device-peer-persistence.mjs",
