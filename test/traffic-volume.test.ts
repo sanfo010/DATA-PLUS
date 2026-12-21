@@ -4,6 +4,9 @@ import {
   formatBytes,
   formatExactBytes,
   labHasRecentHandshake,
+  labConnected,
+  gatewayReady,
+  labStopConfirmed,
   sessionHasProof,
 } from '../src/traffic-volume.js'
 
@@ -52,4 +55,51 @@ test('a connected lab response with a missing, old or future handshake is unveri
   }
   assert.equal(labHasRecentHandshake({ last_handshake_at: observed_at, observed_at }, now + 180001), false)
   assert.equal(labHasRecentHandshake({ last_handshake_at: '2026-01-02T00:02:30Z', observed_at }, now), true)
+})
+
+test('both live observations must confirm the tunnel, then expire without an API call', () => {
+  const stamp = '2026-01-02T00:03:01Z'
+  const now = Date.parse(stamp)
+  const peer = { status: 'connected', last_handshake_at: stamp, observed_at: stamp }
+  const gateway = { available: true, status: 'connected', observedAt: stamp, handshakeAt: stamp }
+  assert.equal(labConnected(peer, gateway, now + 180000), true)
+  assert.equal(labConnected(peer, gateway, now + 180001), false)
+  assert.equal(labConnected(peer, null, now), false)
+  assert.equal(labConnected({ ...peer, status: 'interrupted' }, gateway, now), false)
+  for (const patch of [
+    { available: false },
+    { status: 'interrupted' },
+    { handshakeAt: null },
+    { handshakeAt: '2026-01-02T00:00:00Z' },
+    { observedAt: 'invalid' },
+  ]) {
+    assert.equal(labConnected(peer, { ...gateway, ...patch }, now), false)
+  }
+})
+
+test('an old or contradictory stop result cannot confirm the current session stopped', () => {
+  const stamp = '2026-01-02T00:03:01Z'
+  const now = Date.parse(stamp)
+  const peer = { id: 'one', status: 'stopped', stopped_at: stamp, observed_at: stamp }
+  const gateway = { available: true, status: 'stopped', observedAt: stamp, handshakeAt: null }
+  assert.equal(labStopConfirmed(peer, gateway, 'one', now), true)
+  assert.equal(labStopConfirmed(peer, gateway, 'two', now), false)
+  assert.equal(labStopConfirmed(peer, gateway, 'one', now + 180001), false)
+  assert.equal(labStopConfirmed({ ...peer, stopped_at: null }, gateway, 'one', now), false)
+  assert.equal(labStopConfirmed({ ...peer, status: 'stopping' }, gateway, 'one', now), false)
+  assert.equal(labStopConfirmed(peer, { ...gateway, status: 'connected' }, 'one', now), false)
+  assert.equal(labStopConfirmed(peer, { ...gateway, available: false }, 'one', now), false)
+  assert.equal(labStopConfirmed(peer, { ...gateway, observedAt: '2026-01-02T00:02:49Z' }, 'one', now), false)
+})
+
+test('a stale availability check cannot keep the gateway available for a new session', () => {
+  const observedAt = '2026-01-02T00:03:01Z'
+  const now = Date.parse(observedAt)
+  const stopped = { available: true, status: 'stopped', observedAt, handshakeAt: null }
+  assert.equal(gatewayReady(stopped, now), true)
+  assert.equal(gatewayReady(stopped, now + 180001), false)
+  assert.equal(gatewayReady(stopped, now - 30001), false)
+  assert.equal(gatewayReady({ ...stopped, available: false }, now), false)
+  assert.equal(gatewayReady({ ...stopped, status: 'unknown' }, now), false)
+  assert.equal(gatewayReady(null, now), false)
 })

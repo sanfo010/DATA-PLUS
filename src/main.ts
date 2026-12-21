@@ -1,5 +1,5 @@
 import './style.css'
-import { formatBytes, formatExactBytes, labHasRecentHandshake, sessionHasProof } from './traffic-volume'
+import { formatBytes, formatExactBytes, gatewayReady, labConnected, labStopConfirmed, sessionHasProof } from './traffic-volume'
 import { createClient, type Session, type SupabaseClient } from '@supabase/supabase-js'
 
 type Screen = 'home' | 'wallet' | 'activity' | 'profile' | 'reserve' | 'reserve-confirm' | 'activate' | 'activation-settings' | 'devices' | 'sessions' | 'settings' | 'notifications' | 'help' | 'terms'
@@ -78,6 +78,7 @@ type LabGatewayStatus = {
   available: boolean
   status: 'connected' | 'interrupted' | 'stopped' | 'unavailable'
   observedAt: string
+  handshakeAt: string | null
 }
 
 const volumeOptions = [
@@ -713,6 +714,7 @@ const renderApp = () => {
   bindAppActions()
   if (activationClockTimer !== null) window.clearInterval(activationClockTimer)
   activationClockTimer = window.setInterval(() => {
+    expireLabConfirmation()
     if (!demoWallet.activationSession) return
     const duration = durationLabel(demoWallet.activationSession.startedAt)
     document.querySelectorAll<HTMLElement>('[data-session-clock]').forEach((element) => { element.textContent = duration })
@@ -945,7 +947,30 @@ const devicesScreen = () => `
     <div class="help-card"><span class="row-icon">${icon('lock', 20)}</span><div><b>Limite de cette étape</b><p>Cette action inscrit un appareil dans le compte, mais ne prouve pas son identité cryptographique. Ce navigateur ne crée aucune clé WireGuard.</p></div></div>
   </section>`
 
+// Change only the status text. Keep focus and do not fetch data on a timer.
+const expireLabConfirmation = () => {
+  if (activeScreen !== 'sessions') return
+  if (!gatewayReady(labGatewayStatus)) {
+    const dot = document.querySelector('.lab-gateway-state .available')
+    if (dot) {
+      dot.classList.remove('available')
+      const message = document.querySelector('[data-gateway-state]')
+      if (message) message.textContent = 'État de la passerelle à actualiser'
+      const start = document.querySelector<HTMLButtonElement>('[data-action="start-lab-session"]')
+      if (start) start.disabled = true
+    }
+  }
+  if (labSession?.status !== 'connected') return
+  const label = document.querySelector('[data-lab-confirmed]')
+  if (label && !labConnected(labSession, labGatewayStatus)) {
+    label.removeAttribute('data-lab-confirmed')
+    label.textContent = 'état non vérifié'
+  }
+}
+document.addEventListener('visibilitychange', expireLabConfirmation)
+
 const sessionsScreen = () => {
+  const gatewayCurrent = !labLoading && gatewayReady(labGatewayStatus)
   const activeDevices = accountDevices.filter((device) => device.status === 'active')
   return `
   <section class="page backend-page sessions-page">
@@ -958,18 +983,17 @@ const sessionsScreen = () => {
       : `<section class="lab-session-card">
       <div class="demo-notice">${icon('shield', 16)} Laboratoire VPN — connexion de test uniquement</div>
       <p>Un tunnel privé local est créé dans WSL pour valider la passerelle. Le client de test WSL transporte le trafic du laboratoire. Aucun accès Internet ni débit du portefeuille n’est fourni.</p>
-      <div class="lab-gateway-state"><span class="status-dot ${labGatewayStatus?.available ? 'available' : ''}"></span>
-        ${labLoading ? 'Vérification de la passerelle…'
-          : labGatewayStatus ? labGatewayStatus.available
-            ? `Passerelle disponible · ${labGatewayStatus.status === 'stopped' ? 'tunnel arrêté' : 'état observé'}`
-            : 'Passerelle indisponible'
-            : 'État de la passerelle non vérifié'}
+      <div class="lab-gateway-state"><span class="status-dot ${gatewayCurrent ? 'available' : ''}"></span>
+        <span data-gateway-state role="status">${labLoading ? 'Vérification de la passerelle…'
+          : gatewayCurrent
+            ? `Passerelle disponible · ${labGatewayStatus?.status === 'stopped' ? 'tunnel arrêté' : 'état observé'}`
+            : labGatewayStatus?.available ? 'État de la passerelle à actualiser' : 'Passerelle non vérifiée'}</span>
       </div>
       ${labError ? `<p class="lab-error" role="alert">${escapeHtml(labError)}</p>` : ''}
       ${labSession ? `<div class="lab-session-details">
         <b>Session de laboratoire · ${labSession.status === 'connected'
-          ? labGatewayStatus?.available && labGatewayStatus.status === 'connected' && labHasRecentHandshake(labSession)
-            ? 'confirmée au dernier relevé' : 'état non vérifié'
+          ? labConnected(labSession, labGatewayStatus)
+            ? '<strong data-lab-confirmed role="status">confirmée au dernier relevé</strong>' : 'état non vérifié'
           : escapeHtml(sessionStatusLabel(labSession.status) || 'État inconnu')}</b>
         <span>Passerelle · reçus ${formatExactBytes(labSession.rx_bytes)} · envoyés ${formatExactBytes(labSession.tx_bytes)}</span>
         <span>Total mesuré · ${formatExactBytes(labSession.total_bytes)}</span>
@@ -984,7 +1008,7 @@ const sessionsScreen = () => {
       </label>
       ${labGatewayStatus?.available && ['connected', 'interrupted'].includes(labGatewayStatus.status)
         ? `<p class="lab-error">Un tunnel non suivi par ce processus est actif. Arrête le laboratoire local avant de démarrer une autre session.</p>` : ''}
-      <button class="primary full" data-action="start-lab-session" ${!activeDevices.length || devicesLoading || labLoading || !controlApiBase || !labGatewayStatus?.available || ['connected', 'interrupted'].includes(labGatewayStatus.status) ? 'disabled' : ''}>${icon('wifi', 18)} Démarrer une session de test</button>`}
+      <button class="primary full" data-action="start-lab-session" ${!activeDevices.length || devicesLoading || !controlApiBase || !gatewayCurrent || labGatewayStatus?.status !== 'stopped' ? 'disabled' : ''}>${icon('wifi', 18)} Démarrer une session de test</button>`}
     </section>`}
     <div class="session-request-card">
       <span class="eyebrow">DEMANDE DE TEST</span>
@@ -1609,10 +1633,11 @@ const loadLabGatewayStatus = async () => {
       return
     }
     const [gateway, session] = await Promise.all([
-      requestControlApi<LabGatewayStatus>('/lab/gateway'),
-      requestControlApi<LabSessionRecord | null>('/lab/sessions/current'),
+      requestControlApi<LabGatewayStatus>('/lab/gateway', { cache: 'no-store' }),
+      requestControlApi<LabSessionRecord | null>('/lab/sessions/current', { cache: 'no-store' }),
     ])
     if (currentSession?.user.id !== userId || generation !== labGeneration) return
+    if (session && session.user_id !== userId) throw new Error('Réponse de session inattendue.')
     labGatewayStatus = gateway
     labSession = session
   } catch (error) {
@@ -1634,8 +1659,9 @@ const startLabSession = async () => {
     showToast('Enregistre un appareil actif avant de démarrer le laboratoire.', 'error')
     return
   }
-  if (!controlApiBase || !currentSession || !labGatewayStatus?.available || labLoading) {
-    showToast('Le backend de laboratoire n’est pas configuré.', 'error')
+  if (!controlApiBase || !currentSession || !gatewayReady(labGatewayStatus) ||
+    labGatewayStatus?.status !== 'stopped' || labLoading) {
+    showToast('Actualise l’état de la passerelle avant de démarrer.', 'error')
     return
   }
   const generation = ++labGeneration
@@ -1648,13 +1674,20 @@ const startLabSession = async () => {
       body: JSON.stringify({ device_id: deviceId, idempotency_key: crypto.randomUUID() }),
     })
     if (generation !== labGeneration) return
+    if (session.user_id !== currentSession.user.id || session.device_id !== deviceId) {
+      throw new Error('Réponse de session inattendue. Actualise l’état du laboratoire.')
+    }
     labSession = session
-    const gateway = await requestControlApi<LabGatewayStatus>('/lab/gateway')
+    const gateway = await requestControlApi<LabGatewayStatus>('/lab/gateway', { cache: 'no-store' })
     if (generation !== labGeneration) return
     labGatewayStatus = gateway
-    showToast('Handshake WireGuard de laboratoire confirmé. Aucun accès Internet ni débit portefeuille.')
+    if (!labConnected(session, gateway)) {
+      throw new Error('Connexion non confirmée par la passerelle. Actualise l’état du laboratoire.')
+    }
+    showToast('Connexion de test confirmée. Aucun accès Internet ni débit du portefeuille.')
   } catch (error) {
     if (generation !== labGeneration) return
+    labGatewayStatus = null
     labError = backendErrorMessage(getErrorMessage(error, 'Impossible de démarrer le laboratoire VPN.'))
     showToast(labError, 'error')
   } finally {
@@ -1686,13 +1719,19 @@ const confirmLabSessionStop = () => {
           { method: 'POST', body: JSON.stringify({}) },
         )
         if (generation !== labGeneration) return
-        labSession = session
-        const gateway = await requestControlApi<LabGatewayStatus>('/lab/gateway')
+        const gateway = await requestControlApi<LabGatewayStatus>('/lab/gateway', { cache: 'no-store' })
         if (generation !== labGeneration) return
+        if (session.user_id !== currentSession?.user.id || session.device_id !== labSession?.device_id ||
+          !labStopConfirmed(session, gateway, sessionId)) {
+          throw new Error('Arrêt non confirmé par la passerelle. Actualise l’état du laboratoire.')
+        }
+        labSession = session
         labGatewayStatus = gateway
+        labError = ''
         showToast('Arrêt du tunnel WireGuard local confirmé.')
       } catch (error) {
         if (generation !== labGeneration) return
+        labGatewayStatus = null
         labError = backendErrorMessage(getErrorMessage(error, 'Impossible de confirmer l’arrêt du tunnel.'))
         showToast(labError, 'error')
       } finally {

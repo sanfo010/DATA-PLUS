@@ -45,6 +45,8 @@ export function sessionHasProof(row: {
 
 // Mirror the lab controller's 180 s freshness window and 30 s clock skew.
 // This is presentation only. No client-side observation grants VPN access.
+const fresh = (age: number) => age >= -30000 && age <= 180000
+
 export function labHasRecentHandshake(
   row: { last_handshake_at: string | null; observed_at: string },
   now = Date.now(),
@@ -52,6 +54,58 @@ export function labHasRecentHandshake(
   if (typeof row.last_handshake_at !== 'string' || typeof row.observed_at !== 'string') return false
   const observed = Date.parse(row.observed_at)
   const handshake = Date.parse(row.last_handshake_at)
-  const fresh = (age: number) => age >= -30000 && age <= 180000
   return fresh(now - observed) && fresh(observed - handshake) && fresh(now - handshake)
+}
+
+type LabGateway = {
+  available: boolean
+  status: string
+  observedAt: string
+  handshakeAt: string | null
+}
+
+export function gatewayReady(gateway: LabGateway | null, now = Date.now()) {
+  return (
+    gateway?.available === true &&
+    ['stopped', 'connected', 'interrupted'].includes(gateway.status) &&
+    typeof gateway.observedAt === 'string' &&
+    fresh(now - Date.parse(gateway.observedAt))
+  )
+}
+
+export function labConnected(
+  session: { status: string; last_handshake_at: string | null; observed_at: string },
+  gateway: LabGateway | null,
+  now = Date.now(),
+) {
+  return (
+    session.status === 'connected' &&
+    gateway?.available === true &&
+    gateway.status === 'connected' &&
+    labHasRecentHandshake(session, now) &&
+    labHasRecentHandshake({ last_handshake_at: gateway.handshakeAt, observed_at: gateway.observedAt }, now)
+  )
+}
+
+export function labStopConfirmed(
+  session: { id: string; status: string; stopped_at: string | null; observed_at: string },
+  gateway: LabGateway | null,
+  expectedId: string,
+  now = Date.now(),
+) {
+  if (
+    session.id !== expectedId ||
+    session.status !== 'stopped' ||
+    gateway?.available !== true ||
+    gateway.status !== 'stopped' ||
+    typeof session.stopped_at !== 'string' ||
+    typeof session.observed_at !== 'string' ||
+    typeof gateway.observedAt !== 'string'
+  )
+    return false
+  const stopped = Date.parse(session.stopped_at)
+  const observed = Date.parse(session.observed_at)
+  const checked = Date.parse(gateway.observedAt)
+  // The second gateway request is made after the stop operation.
+  return stopped <= observed && observed <= checked && fresh(now - stopped) && fresh(now - checked)
 }
