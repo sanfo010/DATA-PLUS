@@ -120,7 +120,30 @@ try {
   await ping(a, 'blocked')
   await ping(b, 'received')
   assert.equal(await measure(b, 2n, show, true)(), 'stop_required')
-  assert.equal(await stopIfNeeded(b, show, remove), 'closed')
+  // Interrupt the reader after the real device update, before reading back the peer list.
+  const balance = () =>
+    sql("select available, held, spent from meter.wallet where owner_id=:'u'", { u: b.owner })
+  const before = await balance()
+  assert.equal(before.split('|')[0], '500000')
+  assert.ok(BigInt(before.split('|')[1]) > 0n)
+  await assert.rejects(
+    stopIfNeeded(b, show, (key) => {
+      remove(key)
+      throw Error('lost removal acknowledgement')
+    }),
+    /lost removal acknowledgement/,
+  )
+  assert.equal(await balance(), before)
+  assert.equal(show('peers'), '')
+  await ping(b, 'blocked')
+  const duplicate = () => assert.fail('Must not remove a second time')
+  assert.equal(await stopIfNeeded(b, show, duplicate), 'closed')
+  const after = await balance()
+  assert.equal(after.split('|')[1], '0')
+  assert.equal(after.split('|')[2], before.split('|')[2])
+  assert.equal(await stopIfNeeded(b, show, duplicate), 'closed')
+  assert.equal(await balance(), after)
+  console.log('PASS lost acknowledgement after removal retained credit until a new live inspection')
   assert.equal(
     await sql(
       `select count(*) from meter.wallet w where owner_id in (:'a',:'b')
