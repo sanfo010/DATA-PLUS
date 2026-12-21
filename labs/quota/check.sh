@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Disposable Unix socket only. No inherited connection settings, no remote fallback.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/../.."
+export PATH="$(pg_config --bindir):$PATH"
+lab=$(mktemp -d /tmp/dataplus-quota.XXXXXXXX)
+cleanup() {
+  if [[ -e "$lab/data/postmaster.pid" ]]; then
+    pg_ctl -D "$lab/data" -m fast -w stop >/dev/null || return 1
+  fi
+  if [[ "$lab" =~ ^/tmp/dataplus-quota\.[A-Za-z0-9]{8}$ ]]; then
+    rm -rf -- "$lab"
+  fi
+}
+trap cleanup EXIT
+postgres --version
+initdb --no-locale -E UTF8 --auth-local=peer --auth-host=reject -D "$lab/data" >/dev/null
+start() {
+  pg_ctl -D "$lab/data" -w -l "$lab/db.log" -o "-h '' -k $lab -c unix_socket_permissions=0700" start >/dev/null
+}
+start
+export QUOTA_SOCKET="$lab"
+env -i PATH="$PATH" createdb -w -h "$lab" -T template0 dataplus_quota_lab
+node --import tsx --test labs/quota/ledger.test.ts
+pg_ctl -D "$lab/data" -m fast -w stop >/dev/null
+start
+node --import tsx labs/quota/restart.ts
+node --import tsx --test labs/quota/traffic.test.ts
+case "${1:-}" in
+  --native) bash scripts/phase9/native.sh --quota-lab ;;
+  --userspace) bash scripts/phase9/userspace.sh --quota-lab ;;
+  "") ;;
+  *) exit 2 ;;
+esac

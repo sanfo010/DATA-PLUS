@@ -1,0 +1,28 @@
+# Comptabilisation du tunnel en laboratoire
+
+Cette expérience suit les sections 6 et 10 de l’architecture réseau. Elle part de la référence de phase 9 et ne valide aucune phase ultérieure. Elle utilise un cluster PostgreSQL jetable, sans écoute TCP. Aucun accès aux tables Supabase ou à un portefeuille réel. Le SQL de ce dossier reste hors de la liste des dix migrations. Ne jamais le copier dans le SQL Editor.
+
+## Essais
+
+Depuis la racine avec Node 24, npm ci, PostgreSQL 16 ou 17 avec pg_config et un compte Linux non privilégié, lancer une des commandes suivantes.
+
+```bash
+bash labs/quota/check.sh
+bash labs/quota/check.sh --userspace
+bash labs/quota/check.sh --native
+```
+
+La première exécute les tests SQL et de lecture, avec redémarrage du serveur. La deuxième ajoute le laboratoire wireguard-go en mémoire de la phase 9 avec Go, make et un compilateur C. La dernière est réservée à une VM Linux dédiée avec sudo, iproute2, ping et WireGuard noyau. Les trois espaces réseau sans route Internet disparaissent à la fin. Les chemins habituels sans option des deux lanceurs de phase 9 restent inchangés.
+
+## Contrat expérimental
+
+* Un propriétaire de test fournit uniquement les crédits synthétiques. Le contrôleur lie la réserve au compte, à la session, aux empreintes du serveur et du pair, à la génération et aux deux compteurs de départ. La base sérialise les réservations du compte et interdit deux sessions simultanées pour une clé.
+* Le lecteur local mesure les compteurs RX et TX de la passerelle. La convention d’essai additionne les deux sens en octets de tunnel, négociation comprise selon le compteur. Les nombres sont transmis sous forme décimale exacte. Les crédits historiques en Mo, la démonstration web et les octets utiles d’une application restent distincts.
+* Chaque événement a un UUID unique par session et un numéro consécutif. Le verrou de session protège le calcul, le journal et le portefeuille dans une seule transaction. Un rejeu exact renvoie la décision actuelle. Un identifiant réutilisé avec un autre contenu est rejeté. La base conserve le dépassement sans débiter au-delà de la réserve. Le solde disponible vaut crédit initial moins réserve restante moins octets débités.
+* Un arrêt persistant bloque la réutilisation du pair. Le lecteur relit la décision puis l’identité de la passerelle et ses pairs, retire le pair de cette interface éphémère et en vérifie l’absence avant de libérer le reliquat. Une erreur laisse l’opération en attente. La clôture ne modifie aucun appareil DataPlus.
+
+## Limites et suite
+
+Le pilote de test est seul à écrire sur cette interface. Les deux clients sont interrogés après un premier échange pour mesurer le dépassement. Une coupure à l’octet exact ne peut pas être garantie ainsi. L’essai mesure le dépassement **au dernier relevé**, sans mesurer les paquets éventuels entre celui-ci et le retrait. Le stockage des compteurs après un redémarrage PostgreSQL est testé. Un changement de génération réseau ou une baisse des compteurs est refusé et demande un rapprochement. Le redémarrage réseau ne doit jamais réinitialiser un solde.
+
+Avant tout raccordement, prévoir un verrou de passerelle partagé avec la saga de révocation, une identité de génération fiable, une limite côté passerelle avec expiration locale si le contrôleur est indisponible, la persistance des relevés non livrés et une dernière mesure après blocage. Le rôle de mesure est une frontière de confiance. Une fonction SQL seule ne prouve aucune absence physique. Aucun téléphone ni navigateur ne doit obtenir cette identité. Le webhook et l’API existants ne sont pas raccordés. Définir la politique commerciale et le traitement des écarts avant tout débit réel.

@@ -2,7 +2,11 @@
 # Dedicated Linux VM only. No host routes, default routes, NAT or external endpoints.
 set -euo pipefail
 umask 077
-: "${PHASE9_STACK:?Missing disposable local stack}"
+if [[ ${1:-} == --quota-lab ]]; then
+  : "${QUOTA_SOCKET:?Missing disposable quota database}"
+else
+  : "${PHASE9_STACK:?Missing disposable local stack}"
+fi
 for tool in sudo ip wg ping node flock; do
   command -v "$tool" >/dev/null || { echo "Missing $tool. Native WireGuard NOT tested." >&2; exit 1; }
 done
@@ -55,6 +59,13 @@ for ns in "${namespaces[@]}"; do
   routes=$(sudo -n ip -n "$ns" route show default)
   [[ -z "$routes" ]]
 done
+if [[ ${1:-} == --quota-lab ]]; then
+  mkdir "$lab/devices"
+  wg genkey > "$lab/devices/server.key"
+  wg pubkey < "$lab/devices/server.key" > "$lab/devices/server.pub"
+  node --import tsx labs/quota/tunnels.ts "$lab"
+  exit 0
+fi
 # Only the private storage directory differs from the production scripts.
 mkdir "$lab/scripts"
 for name in wg-device-control setup-wg-device-gateway device-wg-gateway-info \

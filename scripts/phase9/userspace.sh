@@ -2,7 +2,11 @@
 # Optional Cloud proof. This is NOT the native GitHub Actions check.
 set -euo pipefail
 umask 077
-: "${PHASE9_STACK:?Missing disposable local stack}"
+if [[ ${1:-} == --quota-lab ]]; then
+  : "${QUOTA_SOCKET:?Missing disposable quota database}"
+else
+  : "${PHASE9_STACK:?Missing disposable local stack}"
+fi
 for name in wgdpdev0 a b; do
   [[ ! -e "/sys/class/net/$name" ]] || { echo 'Use an isolated Linux environment.' >&2; exit 1; }
 done
@@ -47,4 +51,8 @@ for file in "$lab/devices/server" "$lab/a" "$lab/b"; do
   wg genkey > "$file.key"
   wg pubkey < "$file.key" > "$file.pub"
 done
+if [[ ${1:-} == --quota-lab ]]; then
+  timeout 90 node --import tsx labs/quota/tunnels.ts "$lab"
+  exit 0
+fi
 timeout 240 node --import tsx scripts/phase9/userspace.ts
