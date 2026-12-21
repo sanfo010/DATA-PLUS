@@ -27,6 +27,12 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Keep the offline CI smoke APK separate from users' installed data and keys.
+            if (providers.gradleProperty("dataplusPhase9Smoke").orNull == "true") {
+                applicationIdSuffix = ".phase9"
+            }
+        }
         release {
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
