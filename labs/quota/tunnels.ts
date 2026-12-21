@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { limits, packetRules, readCounters as readIpCounters } from './packet-limit.js'
 import { sql } from './postgres.js'
@@ -86,8 +86,10 @@ function installPacketLimit() {
   assert.equal(invoke('g', 'ip', 'netns', 'identify'), 'dp9-' + tag + '-g')
   assert.equal(invoke('g', 'ip', 'route', 'show', 'default'), '')
   // One atomic batch in the disposable gateway, before any peer or route is enabled.
-  const apply = spawnSync('sudo', [...ns('g'), 'nft', '-f', '-'], {
-    input: packetRules(),
+  // nft 1.0.9 rejects Node's stdin socket. Use the launcher's private temporary directory.
+  const batch = root + '/packet-limit.nft'
+  writeFileSync(batch, packetRules(), { flag: 'wx', mode: 0o600 })
+  const apply = spawnSync('sudo', [...ns('g'), 'nft', '-f', batch], {
     encoding: 'utf8',
     timeout: 10000,
   })
