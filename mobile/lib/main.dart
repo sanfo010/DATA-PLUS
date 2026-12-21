@@ -7,6 +7,7 @@ import 'package:wireguard_flutter/wireguard_flutter.dart';
 import 'package:wireguard_flutter/wireguard_flutter_platform_interface.dart';
 
 import 'device_peers/device_peer_client.dart';
+import 'device_peers/session_card.dart';
 
 const _supabaseUrl = String.fromEnvironment('SUPABASE_URL');
 const _supabasePublicKey = String.fromEnvironment('SUPABASE_ANON_KEY');
@@ -379,6 +380,7 @@ class _DevicePeerScreenState extends State<_DevicePeerScreen> {
   String? _selectedDeviceId;
   DevicePeerSession? _session;
   Timer? _pollTimer;
+  bool _sessionStale = false;
   int _restoreGeneration = 0;
 
   bool _busy = false;
@@ -514,7 +516,7 @@ class _DevicePeerScreenState extends State<_DevicePeerScreen> {
 
     setState(() {
       _session = session;
-      _message = 'Tunnel confirmé par une poignée de main WireGuard récente.';
+      _message = null;
     });
 
     _startPolling();
@@ -623,6 +625,7 @@ class _DevicePeerScreenState extends State<_DevicePeerScreen> {
 
   void _startPolling() {
     _pollTimer?.cancel();
+    _sessionStale = false;
 
     if (_session == null ||
         _session!.status == 'stopped' ||
@@ -645,7 +648,11 @@ class _DevicePeerScreenState extends State<_DevicePeerScreen> {
         final updated = await _client.refreshSession(expected);
         if (!stillCurrent()) return;
 
-        setState(() => _session = updated);
+        setState(() {
+          _session = updated;
+          _sessionStale = false;
+          if (updated.status != 'stopping') _message = null;
+        });
 
         if (updated.status == 'stopped' || updated.status == 'failed') {
           timer.cancel();
@@ -653,23 +660,14 @@ class _DevicePeerScreenState extends State<_DevicePeerScreen> {
       } catch (_) {
         if (!stillCurrent()) return;
         setState(() {
-          _error = 'État de session temporairement indisponible.';
+          _sessionStale = true;
+          _message = null;
         });
       } finally {
         polling = false;
       }
     });
   }
-
-  String _statusLabel(String? status) => switch (status) {
-    'connected' => 'Connecté · poignée de main confirmée',
-    'connecting' => 'Connexion en cours',
-    'stopping' => 'Arrêt en attente de confirmation',
-    'interrupted' => 'Interrompu · reconnexion possible',
-    'failed' => 'Échec',
-    'stopped' => 'Déconnecté',
-    _ => 'Aucune session active',
-  };
 
   @override
   Widget build(BuildContext context) {
@@ -698,8 +696,8 @@ class _DevicePeerScreenState extends State<_DevicePeerScreen> {
             ),
             const SizedBox(height: 8),
             const Text(
-              'Enrôlez cet appareil puis établissez un tunnel WireGuard '
-              'authentifié.',
+              'Le tunnel de test nécessite déjà une connexion Wi-Fi ou mobile. '
+              'Il donne accès au réseau privé du laboratoire.',
             ),
             const SizedBox(height: 20),
             Card(
@@ -752,26 +750,16 @@ class _DevicePeerScreenState extends State<_DevicePeerScreen> {
                     : (id) {
                         setState(() {
                           _selectedDeviceId = id;
+                          _message = null;
                           _session = null;
                         });
                         unawaited(_restoreSession());
                       },
               ),
               const SizedBox(height: 14),
-              Card(
-                child: ListTile(
-                  leading: Icon(
-                    session?.status == 'connected'
-                        ? Icons.verified
-                        : Icons.shield_outlined,
-                  ),
-                  title: Text(_statusLabel(session?.status)),
-                  subtitle: session == null
-                      ? null
-                      : Text(
-                          'Session …${session.id.substring(session.id.length - 8)}',
-                        ),
-                ),
+              SessionCard(
+                session: session,
+                stale: session != null && _sessionStale,
               ),
               const SizedBox(height: 12),
               FilledButton.icon(

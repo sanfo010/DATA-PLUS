@@ -11,7 +11,7 @@ import '../security/wireguard_key_generator.dart';
 typedef AccessTokenProvider = Future<String> Function();
 
 class DevicePeerConfiguration {
-  const DevicePeerConfiguration({
+  const DevicePeerConfiguration._({
     required this.peerId,
     required this.address,
     required this.serverPublicKey,
@@ -25,29 +25,90 @@ class DevicePeerConfiguration {
   final String endpoint;
   final List<String> allowedIps;
 
+  // The server only issues the device lab route. Never expand a response
+  // into additional wg-quick directives, peers, DNS settings or default routes.
+  static bool _validKey(String value) {
+    if (value.length != 44 ||
+        !RegExp(r'^[A-Za-z0-9+/]{43}=$').hasMatch(value)) {
+      return false;
+    }
+    try {
+      final bytes = base64Decode(value);
+      return bytes.length == 32 &&
+          bytes.any((b) => b != 0) &&
+          base64Encode(bytes) == value;
+    } on FormatException {
+      return false;
+    }
+  }
+
+  static bool _validEndpoint(String value) {
+    if (value.length > 259) return false;
+    final match = RegExp(
+      r'^(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):([0-9]{1,5})$',
+    ).firstMatch(value);
+    if (match == null || match.end != value.length) return false;
+    final port = int.parse(match[2]!);
+    if (port < 1 || port > 65535) return false;
+    final host = match[1]!;
+    if (host.startsWith('[')) {
+      return InternetAddress.tryParse(
+            host.substring(1, host.length - 1),
+          )?.type ==
+          InternetAddressType.IPv6;
+    }
+    if (RegExp(r'^[0-9.]+$').hasMatch(host)) {
+      return InternetAddress.tryParse(host)?.address == host;
+    }
+    final label = RegExp(r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$');
+    return host.length <= 253 && host.split('.').every(label.hasMatch);
+  }
+
   factory DevicePeerConfiguration.fromJson(Map<String, dynamic> json) {
-    final allowedIps = json['allowed_ips'];
-    if (json['peer_id'] is! String ||
-        json['address'] is! String ||
-        json['server_public_key'] is! String ||
-        json['endpoint'] is! String ||
-        allowedIps is! List ||
-        allowedIps.any((item) => item is! String)) {
+    final routes = json['allowed_ips'];
+    final peer = json['peer_id'];
+    final serverKey = json['server_public_key'];
+    final endpoint = json['endpoint'];
+    final address = json['address'];
+    final ip = address is String && address.endsWith('/32')
+        ? InternetAddress.tryParse(address.substring(0, address.length - 3))
+        : null;
+    if (peer is! String ||
+        !RegExp(
+          r'^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$',
+        ).hasMatch(peer) ||
+        address is! String ||
+        ip == null ||
+        ip.type != InternetAddressType.IPv4 ||
+        '${ip.address}/32' != address ||
+        !address.startsWith('10.78.0.') ||
+        ip.rawAddress.last < 10 ||
+        ip.rawAddress.last > 254 ||
+        serverKey is! String ||
+        !_validKey(serverKey) ||
+        endpoint is! String ||
+        !_validEndpoint(endpoint) ||
+        routes is! List ||
+        routes.length != 1 ||
+        routes.single != '10.78.0.0/24') {
       throw const FormatException(
         'WireGuard configuration response is invalid.',
       );
     }
-    return DevicePeerConfiguration(
-      peerId: json['peer_id'] as String,
-      address: json['address'] as String,
-      serverPublicKey: json['server_public_key'] as String,
-      endpoint: json['endpoint'] as String,
-      allowedIps: allowedIps.cast<String>(),
+    return DevicePeerConfiguration._(
+      peerId: peer,
+      address: address,
+      serverPublicKey: serverKey,
+      endpoint: endpoint,
+      allowedIps: const ['10.78.0.0/24'],
     );
   }
 
-  String toWgQuickConfig(String privateKey) =>
-      '''
+  String toWgQuickConfig(String privateKey) {
+    if (!_validKey(privateKey)) {
+      throw const FormatException('Invalid local WireGuard identity.');
+    }
+    return '''
 [Interface]
 PrivateKey = $privateKey
 Address = $address
@@ -58,6 +119,7 @@ AllowedIPs = ${allowedIps.join(', ')}
 PersistentKeepalive = 25
 Endpoint = $endpoint
 ''';
+  }
 }
 
 class DevicePeerSession {
@@ -67,6 +129,7 @@ class DevicePeerSession {
     required this.deviceId,
     required this.peerId,
     required this.status,
+    this.observedBytes,
   });
 
   final String id;
@@ -74,6 +137,19 @@ class DevicePeerSession {
   final String deviceId;
   final String peerId;
   final String status;
+  final BigInt? observedBytes;
+
+  static BigInt? _counter(Object? value) {
+    if (value is int && value >= 0 && value <= 9007199254740991) {
+      return BigInt.from(value);
+    }
+    if (value is! String ||
+        !RegExp(r'^(0|[1-9][0-9]{0,19})$').hasMatch(value)) {
+      return null;
+    }
+    final n = BigInt.parse(value);
+    return n.bitLength <= 64 ? n : null;
+  }
 
   factory DevicePeerSession.fromJson(Map<String, dynamic> json) {
     if (json['id'] is! String ||
@@ -84,7 +160,10 @@ class DevicePeerSession {
         json['gateway_mode'] != 'device_peer') {
       throw const FormatException('Device-peer session response is invalid.');
     }
+    final rx = _counter(json['rx_bytes']);
+    final tx = _counter(json['tx_bytes']);
     return DevicePeerSession(
+      observedBytes: rx == null || tx == null ? null : rx + tx,
       id: json['id'] as String,
       userId: json['user_id'] as String,
       deviceId: json['device_id'] as String,
@@ -253,11 +332,12 @@ class DevicePeerClient {
         throw const FormatException('Session and WireGuard peer do not match.');
       }
 
+      final config = configuration.toWgQuickConfig(identity.privateKey);
       await tunnel.initialize(interfaceName: interfaceName);
       vpnStartRequested = true;
       await tunnel.startVpn(
         serverAddress: configuration.endpoint,
-        wgQuickConfig: configuration.toWgQuickConfig(identity.privateKey),
+        wgQuickConfig: config,
         providerBundleIdentifier: providerBundleIdentifier,
       );
       final deadline = DateTime.now().add(const Duration(seconds: 20));
