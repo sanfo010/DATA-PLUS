@@ -91,7 +91,8 @@ export function createApp(config: ServerConfig, dependencies: AppDependencies = 
       console.info(JSON.stringify({
         requestId: request.requestId,
         method: request.method,
-        path: request.path,
+        // Log the route template only. Raw paths include device and session identifiers.
+        path: request.route?.path ?? 'unmatched',
         status: response.statusCode,
         durationMs: Date.now() - started,
       }))

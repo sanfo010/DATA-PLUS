@@ -32,7 +32,7 @@ async function fixture() {
   if (login.error) throw login.error
   const uid = login.data.user.id
   const repo = new SupabaseLabRepository(config)
-  const data = new SupabaseUserDataService(client)
+  const data = new SupabaseUserDataService(client, true)
   const device = await data.registerDevice('Local test', 'android', randomUUID())
   const id = device.id
   const key = randomBytes(32).toString('base64')

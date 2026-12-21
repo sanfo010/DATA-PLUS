@@ -129,6 +129,8 @@ let accountDevices: DeviceRecord[] = []
 let deviceLoadError = ''
 let devicesLoading = false
 let deviceLoadGeneration = 0
+let canRevokeDevice = false
+let labGeneration = 0
 let accountSessions: VpnSessionRecord[] = []
 let sessionLoadError = ''
 let sessionsLoading = false
@@ -199,6 +201,18 @@ const requestControlApi = async <T>(path: string, init: RequestInit = {}): Promi
     throw new Error('Réponse invalide du backend DataPlus.')
   }
   return payload.data as T
+}
+
+type Capabilities = { devicePeers?: string; labSessions?: string }
+
+const readCapabilities = async (): Promise<Capabilities> => {
+  if (!controlApiBase) return {}
+  try {
+    return await requestControlApi<Capabilities>('/capabilities', { cache: 'no-store' }) ?? {}
+  } catch {
+    // The device register remains readable when the optional modules cannot be verified.
+    return {}
+  }
 }
 
 const localAvatarKey = (userId: string) => `dataplus_profile_avatar:${userId}`
@@ -921,9 +935,11 @@ const devicesScreen = () => `
         <article class="device-card">
           <span class="device-icon">${icon(device.platform === 'web' ? 'home' : 'user', 21)}</span>
           <div class="device-copy"><b>${escapeHtml(device.device_name)}</b><span>${devicePlatformLabel(device.platform)} · ajouté le ${formatDate(device.created_at)}</span><small class="device-status ${device.status}">${deviceStatusLabel(device.status)}</small></div>
-          ${device.status !== 'revoked' ? `<button class="icon-button device-revoke" data-action="revoke-device" data-device-id="${escapeHtml(device.id)}" aria-label="Révoquer ${escapeHtml(device.device_name)}">${icon('trash', 18)}</button>` : ''}
+          ${canRevokeDevice && device.status !== 'revoked' ? `<button class="icon-button device-revoke" data-action="revoke-device" data-device-id="${escapeHtml(device.id)}" aria-label="Révoquer ${escapeHtml(device.device_name)}">${icon('trash', 18)}</button>` : ''}
         </article>`).join('')}</div>`
       : `<div class="empty-state"><span>${icon('user', 22)}</span><b>Aucun appareil enregistré</b><small>Ajoute cet appareil au registre de ton compte.</small></div>` : ''}
+    ${!devicesLoading && !canRevokeDevice && accountDevices.some(d => d.status !== 'revoked')
+      ? '<p class="screen-intro" role="status">Révocation indisponible. Vérifie le service WireGuard puis actualise la liste des appareils.</p>' : ''}
     <button class="primary full device-add" data-action="register-device" ${devicesLoading || deviceLoadError ? 'disabled' : ''}>${icon('plus', 19)} Enregistrer cet appareil</button>
     <div class="help-card"><span class="row-icon">${icon('lock', 20)}</span><div><b>Limite de cette étape</b><p>Cette action inscrit un appareil dans le compte, mais ne prouve pas son identité cryptographique. Aucune clé privée/public WireGuard n’est créée ni stockée.</p></div></div>
   </section>`
@@ -1229,7 +1245,7 @@ const navigate = (screen: Screen) => {
   if (screen === 'sessions') {
     void loadAccountDevices()
     void loadAccountSessions()
-  void loadLabGatewayStatus()
+    void loadLabGatewayStatus()
   }
 }
 
@@ -1248,7 +1264,7 @@ const bindAppActions = () => {
     if (action === 'revoke-device') { confirmDeviceRevocation(target.dataset.deviceId || ''); return }
     if (action === 'request-session') { void requestControlSession(); return }
     if (action === 'start-lab-session') { void startLabSession(); return }
-    if (action === 'refresh-lab') { void refreshLabSession(); return }
+    if (action === 'refresh-lab') { void loadLabGatewayStatus(); return }
     if (action === 'stop-lab-session') { confirmLabSessionStop(); return }
     if (action === 'stop-session') { confirmSessionStop(target.dataset.sessionId || ''); return }
     if (action === 'session-detail') { showControlSessionDetail(target.dataset.sessionId || ''); return }
@@ -1503,9 +1519,11 @@ const loadAccountDevices = async () => {
   const userId = currentSession.user.id
   const generation = ++deviceLoadGeneration
   devicesLoading = true
+  canRevokeDevice = false
   deviceLoadError = ''
   if (activeScreen === 'devices' || activeScreen === 'sessions') renderCurrentScreen()
   try {
+    const capabilities = activeScreen === 'devices' ? readCapabilities() : null
     const data = controlApiBase
       ? await requestControlApi<DeviceRecord[]>('/devices')
       : await (async () => {
@@ -1516,7 +1534,9 @@ const loadAccountDevices = async () => {
         if (error) throw error
         return data || []
       })()
+    const features = await capabilities
     if (currentSession?.user.id !== userId || generation !== deviceLoadGeneration) return
+    canRevokeDevice = features?.devicePeers === 'enabled'
     accountDevices = data as DeviceRecord[]
   } catch (error) {
     console.error('Could not load account devices:', error)
@@ -1566,7 +1586,9 @@ const loadAccountSessions = async () => {
 }
 
 const loadLabGatewayStatus = async () => {
+  const generation = ++labGeneration
   if (!controlApiBase || !currentSession) {
+    labLoading = false
     labError = 'Le backend de laboratoire n’est pas configuré.'
     labGatewayStatus = null
     labSession = null
@@ -1578,45 +1600,31 @@ const loadLabGatewayStatus = async () => {
   labError = ''
   if (activeScreen === 'sessions') renderCurrentScreen()
   try {
+    const capabilities = await readCapabilities()
+    if (currentSession?.user.id !== userId || generation !== labGeneration) return
+    if (capabilities.labSessions !== 'enabled') {
+      labGatewayStatus = null
+      labSession = null
+      labError = 'Laboratoire VPN indisponible. Les demandes de session restent accessibles.'
+      return
+    }
     const [gateway, session] = await Promise.all([
       requestControlApi<LabGatewayStatus>('/lab/gateway'),
       requestControlApi<LabSessionRecord | null>('/lab/sessions/current'),
     ])
-    if (currentSession?.user.id !== userId) return
+    if (currentSession?.user.id !== userId || generation !== labGeneration) return
     labGatewayStatus = gateway
     labSession = session
   } catch (error) {
-    console.error('Could not inspect local VPN lab:', error)
-    if (currentSession?.user.id !== userId) return
+    if (currentSession?.user.id !== userId || generation !== labGeneration) return
     labError = backendErrorMessage(getErrorMessage(error, 'Impossible de vérifier le laboratoire VPN.'))
     labGatewayStatus = null
     labSession = null
   } finally {
-    if (currentSession?.user.id === userId) {
+    if (currentSession?.user.id === userId && generation === labGeneration) {
       labLoading = false
       if (activeScreen === 'sessions') renderCurrentScreen()
     }
-  }
-}
-
-const refreshLabSession = async () => {
-  if (!controlApiBase || !currentSession) return
-  labLoading = true
-  labError = ''
-  renderCurrentScreen()
-  try {
-    const [gateway, session] = await Promise.all([
-      requestControlApi<LabGatewayStatus>('/lab/gateway'),
-      requestControlApi<LabSessionRecord | null>('/lab/sessions/current'),
-    ])
-    labGatewayStatus = gateway
-    labSession = session
-  } catch (error) {
-    console.error('Could not refresh local VPN lab:', error)
-    labError = backendErrorMessage(getErrorMessage(error, 'Impossible d’actualiser le laboratoire VPN.'))
-  } finally {
-    labLoading = false
-    if (activeScreen === 'sessions') renderCurrentScreen()
   }
 }
 
@@ -1626,32 +1634,40 @@ const startLabSession = async () => {
     showToast('Enregistre un appareil actif avant de démarrer le laboratoire.', 'error')
     return
   }
-  if (!controlApiBase) {
+  if (!controlApiBase || !currentSession || !labGatewayStatus?.available || labLoading) {
     showToast('Le backend de laboratoire n’est pas configuré.', 'error')
     return
   }
+  const generation = ++labGeneration
   labLoading = true
   labError = ''
   renderCurrentScreen()
   try {
-    labSession = await requestControlApi<LabSessionRecord>('/lab/sessions', {
+    const session = await requestControlApi<LabSessionRecord>('/lab/sessions', {
       method: 'POST',
       body: JSON.stringify({ device_id: deviceId, idempotency_key: crypto.randomUUID() }),
     })
-    labGatewayStatus = await requestControlApi<LabGatewayStatus>('/lab/gateway')
+    if (generation !== labGeneration) return
+    labSession = session
+    const gateway = await requestControlApi<LabGatewayStatus>('/lab/gateway')
+    if (generation !== labGeneration) return
+    labGatewayStatus = gateway
     showToast('Handshake WireGuard de laboratoire confirmé. Aucun accès Internet ni débit portefeuille.')
   } catch (error) {
-    console.error('Could not start local VPN lab session:', error)
+    if (generation !== labGeneration) return
     labError = backendErrorMessage(getErrorMessage(error, 'Impossible de démarrer le laboratoire VPN.'))
     showToast(labError, 'error')
   } finally {
-    labLoading = false
-    if (activeScreen === 'sessions') renderCurrentScreen()
+    if (generation === labGeneration) {
+      labLoading = false
+      if (activeScreen === 'sessions') renderCurrentScreen()
+    }
   }
 }
 
 const confirmLabSessionStop = () => {
-  if (!labSession || !controlApiBase) return
+  if (!labSession || !controlApiBase || labLoading) return
+  const opened = labGeneration
   const sessionId = labSession.id
   const modal = openModal(
     'Arrêter le tunnel de test ?',
@@ -1660,22 +1676,30 @@ const confirmLabSessionStop = () => {
   )
   modal.querySelector('.modal-action')?.addEventListener('click', () => {
     window.setTimeout(async () => {
+      if (opened !== labGeneration || labSession?.id !== sessionId) return
+      const generation = ++labGeneration
       labLoading = true
       renderCurrentScreen()
       try {
-        labSession = await requestControlApi<LabSessionRecord>(
+        const session = await requestControlApi<LabSessionRecord>(
           `/lab/sessions/${encodeURIComponent(sessionId)}/stop`,
           { method: 'POST', body: JSON.stringify({}) },
         )
-        labGatewayStatus = await requestControlApi<LabGatewayStatus>('/lab/gateway')
+        if (generation !== labGeneration) return
+        labSession = session
+        const gateway = await requestControlApi<LabGatewayStatus>('/lab/gateway')
+        if (generation !== labGeneration) return
+        labGatewayStatus = gateway
         showToast('Arrêt du tunnel WireGuard local confirmé.')
       } catch (error) {
-        console.error('Could not stop local VPN lab session:', error)
+        if (generation !== labGeneration) return
         labError = backendErrorMessage(getErrorMessage(error, 'Impossible de confirmer l’arrêt du tunnel.'))
         showToast(labError, 'error')
       } finally {
-        labLoading = false
-        if (activeScreen === 'sessions') renderCurrentScreen()
+        if (generation === labGeneration) {
+          labLoading = false
+          if (activeScreen === 'sessions') renderCurrentScreen()
+        }
       }
     }, 230)
   })
@@ -1748,6 +1772,9 @@ const openDeviceRegistration = () => {
 }
 
 const confirmDeviceRevocation = (deviceId: string) => {
+  if (!controlApiBase || !canRevokeDevice || !currentSession) return
+  const userId = currentSession.user.id
+  const generation = deviceLoadGeneration
   const device = accountDevices.find((item) => item.id === deviceId)
   if (!device) {
     showToast('Cet appareil est introuvable dans ton compte.', 'error')
@@ -1760,21 +1787,21 @@ const confirmDeviceRevocation = (deviceId: string) => {
   )
   modal.querySelector('.modal-action')?.addEventListener('click', () => {
     window.setTimeout(async () => {
+      if (generation !== deviceLoadGeneration || currentSession?.user.id !== userId || !canRevokeDevice) return
       try {
-        if (controlApiBase) {
-          await requestControlApi<DeviceRecord>(`/devices/${encodeURIComponent(deviceId)}/revoke`, {
-            method: 'POST',
-            body: JSON.stringify({}),
-          })
-        } else {
-          const { error } = await supabase.rpc('revoke_dataplus_device', { p_device_id: deviceId })
-          if (error) throw error
+        const result = await requestControlApi<DeviceRecord & { user_id: string }>(
+          `/devices/${encodeURIComponent(deviceId)}/revoke`, { method: 'POST', body: '{}' },
+        )
+        if (currentSession?.user.id !== userId) return
+        if (result?.id !== deviceId || result.user_id !== userId || result.status !== 'revoked'
+          || !result.revoked_at || !Number.isFinite(Date.parse(result.revoked_at))) {
+          throw new Error('Révocation non confirmée. Actualise la liste des appareils.')
         }
         await loadAccountDevices()
-        showToast('Appareil révoqué.')
-      } catch (error) {
-        console.error('Could not revoke account device:', error)
-        showToast(backendErrorMessage(getErrorMessage(error, 'Impossible de révoquer cet appareil.')), 'error')
+        if (currentSession?.user.id === userId) showToast('Appareil révoqué.')
+      } catch {
+        if (currentSession?.user.id !== userId) return
+        showToast('Révocation non confirmée. Vérifie les sessions et actualise les appareils.', 'error')
       }
     }, 230)
   })
@@ -2057,13 +2084,14 @@ const editProfile = () => {
   })
 }
 
-const logout = async () => {
-  if (activationClockTimer !== null) {
-    window.clearInterval(activationClockTimer)
-    activationClockTimer = null
-  }
-  await supabase.auth.signOut()
-  currentSession = null
+const resetAccountState = () => {
+  activeScreen = 'home'
+  canRevokeDevice = false
+  labGeneration += 1
+  labGatewayStatus = null
+  labSession = null
+  labError = ''
+  labLoading = false
   currentProfile = null
   accountDevices = []
   accountSessions = []
@@ -2075,6 +2103,16 @@ const logout = async () => {
   devicesLoading = false
   sessionsLoading = false
   demoWallet = { entries: [], activationSession: null, notifications: [] }
+}
+
+const logout = async () => {
+  if (activationClockTimer !== null) {
+    window.clearInterval(activationClockTimer)
+    activationClockTimer = null
+  }
+  await supabase.auth.signOut()
+  currentSession = null
+  resetAccountState()
   auth()
 }
 
@@ -2145,28 +2183,10 @@ supabase.auth.onAuthStateChange((_event, session) => {
     updatePassword()
   } else if (_event === 'SIGNED_OUT') {
     currentSession = null
-    currentProfile = null
-    accountDevices = []
-    accountSessions = []
-    pendingSessionRequest = null
-    deviceLoadGeneration += 1
-    sessionLoadGeneration += 1
-    deviceLoadError = ''
-    sessionLoadError = ''
-    devicesLoading = false
-    sessionsLoading = false
+    resetAccountState()
+    auth()
   } else if (session) {
-    if (currentSession?.user.id !== session.user.id) {
-      accountDevices = []
-      accountSessions = []
-      pendingSessionRequest = null
-      deviceLoadGeneration += 1
-      sessionLoadGeneration += 1
-      deviceLoadError = ''
-      sessionLoadError = ''
-      devicesLoading = false
-      sessionsLoading = false
-    }
+    if (currentSession?.user.id !== session.user.id) resetAccountState()
     currentSession = session
   }
 })

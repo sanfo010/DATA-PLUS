@@ -62,3 +62,39 @@ Une machine de test Windows 11 distincte et suffisamment équipée peut effectue
 Le test Linux ne couvre ni les redirections de flux Windows, ni les chemins sur les lecteurs Windows, ni le cycle de vie de WSL. Les deux appareils du laboratoire sont virtuels. Un test avec des téléphones physiques constitue une preuve distincte.
 
 La [procédure Staging](phase9-staging.md) ne fait partie d’aucun workflow automatique.
+
+### Rejouer les quatre tests Windows dans une machine de test dédiée
+
+Sur Windows x64, utiliser une copie neuve du dépôt, Node 24, Flutter 3.44.4 et une
+distribution Ubuntu WSL2 réservée à ce test. Installer au préalable Bash, util-linux,
+iproute2 et wireguard-tools dans Ubuntu. Ne lancer ni le backend ni une passerelle
+sur cette machine pendant le test. Depuis la racine du dépôt dans PowerShell, lancer
+`npm ci`, puis `node scripts/phase9/windows-wsl.mjs --isolated-lab`.
+
+La commande vérifie le noyau, les outils et l’absence de laboratoire préexistant,
+puis crée une interface de contrôle dans un espace réseau temporaire. Elle exécute
+les trois tests Flutter de compatibilité WSL et le test Node des deux pairs.
+Exiger trois réussites Flutter et une Node, sans test ignoré. Le laboratoire laisse
+son identité serveur dans la distribution jetable. Ne jamais supprimer un ancien
+dossier pour faire passer ce contrôle. Une seconde exécution exige un laboratoire
+neuf. Le scénario complet avec redémarrage de WSL et trafic reste distinct.
+
+### Clients et révocation
+
+Le web consulte `GET /api/v1/capabilities`. Si le module des pairs est désactivé ou
+inconnu, le registre reste lisible et l’interface signale que la révocation durable
+est indisponible. L’API Supabase refuse alors la révocation avec HTTP 503 et le code
+`revocation_unavailable`. Lorsque le module est actif, la saga vérifie la passerelle
+avant la confirmation SQL. Le client mobile attend une confirmation datée du bon
+compte et du bon appareil avant d’effacer la clé. Les écrans de laboratoire ignorent
+les réponses devenues obsolètes après un changement de compte ou d’appareil.
+
+### APK de contrôle
+
+Le workflow `phase9-android.yml` produit un APK debug sans paramètres de connexion,
+sous l’identifiant distinct `com.dataplus.dataplus_mobile.phase9`. Il vérifie la
+signature de test et les déclarations Android du service VPN et d’accès réseau.
+Le premier écran doit indiquer que la configuration manque. Cette compilation ne
+valide ni le consentement VPN Android, ni un tunnel physique, ni une signature de
+publication. Les deux APK issus de builds debug distincts peuvent avoir des
+signatures différentes. Ne pas écraser une application contenant des clés.

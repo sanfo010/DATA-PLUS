@@ -15,24 +15,28 @@ test('WSL enrolls distinct native device peers and revokes only the selected pee
     `/mnt/${drive.toLowerCase()}/`).replaceAll('\\', '/')
   const one = randomUUID()
   const two = randomUUID()
-  let gatewayWasPresent = false
-
+  // An error from wsl.exe must never be interpreted as an empty lab.
+  assert.equal(process.platform, 'win32')
+  await execFileAsync('wsl.exe', [
+    '--distribution', 'Ubuntu', '--user', 'root', '--exec', 'bash', '-ec',
+    [
+      'grep -qi microsoft-standard-WSL2 /proc/sys/kernel/osrelease',
+      'ip link show >/dev/null',
+      'test ! -e /sys/class/net/wgdpdev0',
+      'test ! -L /root/dataplus-lab',
+      'test ! -e /root/dataplus-lab/devices',
+      'test ! -L /root/dataplus-lab/devices',
+    ].join('\n'),
+  ], { windowsHide: true, timeout: 20_000 })
+  let initialized = false
   try {
-    try {
-      await execFileAsync('wsl.exe', [
-        '--distribution', 'Ubuntu', '--', 'ip', 'link', 'show', 'dev', 'wgdpdev0',
-      ], { windowsHide: true })
-      gatewayWasPresent = true
-    } catch {
-      gatewayWasPresent = false
-    }
-
     const publicKeyOne = Buffer.alloc(32, 21).toString('base64')
     const publicKeyTwo = Buffer.alloc(32, 22).toString('base64')
     await gateway.exclusive(async locked => {
       await locked.setup()
       const { live, stored } = await locked.inventory()
       assert.equal(live.length + stored.length, 0, 'Use an isolated empty WSL laboratory')
+      initialized = true
       await locked.enroll(one, publicKeyOne, '10.78.0.10')
       await locked.enroll(two, publicKeyTwo, '10.78.0.11')
     })
@@ -50,16 +54,9 @@ test('WSL enrolls distinct native device peers and revokes only the selected pee
         '--distribution', 'Ubuntu', '--user', 'root', '--', 'stat', '-c', '%a', peerDirectory,
       ], { windowsHide: true })
       assert.equal(directoryMode.stdout.trim(), '700')
-      assert.equal(await (async () => {
-        try {
-          await execFileAsync('wsl.exe', [
-            '--distribution', 'Ubuntu', '--user', 'root', '--', 'test', '-e', `${peerDirectory}/private.key`,
-          ], { windowsHide: true })
-          return true
-        } catch {
-          return false
-        }
-      })(), false)
+      await execFileAsync('wsl.exe', [
+        '--distribution', 'Ubuntu', '--user', 'root', '--exec', 'test', '!', '-e', `${peerDirectory}/private.key`,
+      ], { windowsHide: true })
     }
 
     await gateway.exclusive(async locked => {
@@ -68,23 +65,21 @@ test('WSL enrolls distinct native device peers and revokes only the selected pee
     })
     assert.equal((await gateway.getDeviceStatus(one))?.status, 'revoked')
     assert.equal((await gateway.getDeviceStatus(two))?.status, 'active')
-    if (!gatewayWasPresent) {
-      await execFileAsync('wsl.exe', [
-        '--distribution', 'Ubuntu', '--user', 'root', '--', 'bash', `${scriptDir}/stop-wg-device-gateway.sh`,
-      ], { windowsHide: true })
-      await gateway.exclusive(async locked => {
-        await locked.resume()
-        assert.deepEqual((await locked.inventory()).live, [], 'Files alone must not restore either key')
-      })
-    }
+    await execFileAsync('wsl.exe', [
+      '--distribution', 'Ubuntu', '--user', 'root', '--', 'bash', `${scriptDir}/stop-wg-device-gateway.sh`,
+    ], { windowsHide: true })
+    await gateway.exclusive(async locked => {
+      await locked.resume()
+      assert.deepEqual((await locked.inventory()).live, [], 'Files alone must not restore either key')
+    })
   } finally {
-    for (const id of [one, two]) {
-      await execFileAsync('wsl.exe', [
-        '--distribution', 'Ubuntu', '--user', 'root', '--', 'bash',
-        `${scriptDir}/cleanup-wg-device-test-peer.sh`, id,
-      ], { windowsHide: true })
-    }
-    if (!gatewayWasPresent) {
+    if (initialized) {
+      for (const id of [one, two]) {
+        await execFileAsync('wsl.exe', [
+          '--distribution', 'Ubuntu', '--user', 'root', '--', 'bash',
+          `${scriptDir}/cleanup-wg-device-test-peer.sh`, id,
+        ], { windowsHide: true })
+      }
       const { stdout } = await execFileAsync('wsl.exe', [
         '--distribution', 'Ubuntu', '--user', 'root', '--', 'bash', `${scriptDir}/stop-wg-device-gateway.sh`,
       ], { windowsHide: true })

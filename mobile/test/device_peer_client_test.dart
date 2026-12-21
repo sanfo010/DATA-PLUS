@@ -77,6 +77,144 @@ class MemoryIdentityVault implements WireGuardIdentityVault {
 
 void main() {
   test(
+    'revocation only erases the identity of the confirmed device and owner',
+    () async {
+      const device = '10000000-0000-4000-8000-000000000001';
+      const owner = '20000000-0000-4000-8000-000000000001';
+      const confirmed = {
+        'id': device,
+        'user_id': owner,
+        'status': 'revoked',
+        'revoked_at': '2026-01-01T12:00:00Z',
+      };
+      final vault = MemoryIdentityVault();
+      const identity = StoredWireGuardIdentity(
+        privateKey: 'test-local',
+        publicKey: 'test-public',
+      );
+      await vault.save(owner, device, identity);
+      await vault.saveSessionId(owner, device, 'saved-session');
+      var reply = confirmed;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((request) async {
+        expect(request.method, 'POST');
+        expect(request.uri.path, '/api/v1/devices/$device/revoke');
+        expect(await utf8.decoder.bind(request).join(), '{}');
+        request.response.write(jsonEncode({'data': reply}));
+        await request.response.close();
+      });
+      final client = DevicePeerClient(
+        apiBaseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+        accessTokenProvider: () async => 'test-token',
+        identityStore: vault,
+      );
+      try {
+        for (reply in [
+          {'status': 'revoked'},
+          {...confirmed, 'user_id': 'other'},
+          {...confirmed, 'id': 'other'},
+          {...confirmed, 'status': 'revoking'},
+          {...confirmed, 'revoked_at': 'invalid'},
+        ]) {
+          await expectLater(
+            client.revokeDevice(device, owner),
+            throwsFormatException,
+          );
+          expect(await vault.read(owner, device), same(identity));
+          expect(await vault.readSessionId(owner, device), 'saved-session');
+        }
+        reply = confirmed;
+        await client.revokeDevice(device, owner);
+        expect(await vault.read(owner, device), isNull);
+        expect(await vault.readSessionId(owner, device), isNull);
+      } finally {
+        client.close();
+        await server.close(force: true);
+      }
+    },
+  );
+
+  test(
+    'a stale session response cannot replace the selected session',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((request) async {
+        request.response.write(
+          jsonEncode({
+            'data': {
+              'id': 'other',
+              'user_id': 'owner',
+              'device_id': 'device',
+              'peer_id': 'peer',
+              'gateway_mode': 'device_peer',
+              'status': 'connected',
+            },
+          }),
+        );
+        await request.response.close();
+      });
+      final client = DevicePeerClient(
+        apiBaseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+        accessTokenProvider: () async => 'test-token',
+      );
+      try {
+        await expectLater(client.getSession('current'), throwsFormatException);
+      } finally {
+        client.close();
+        await server.close(force: true);
+      }
+    },
+  );
+
+  test(
+    'polling rejects an unexpected owner, device or peer for the same session',
+    () async {
+      const expected = DevicePeerSession(
+        id: 'current',
+        userId: 'owner',
+        deviceId: 'device',
+        peerId: 'peer',
+        status: 'connecting',
+      );
+      var override = <String, String>{};
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((request) async {
+        request.response.write(
+          jsonEncode({
+            'data': {
+              'id': 'current',
+              'user_id': 'owner',
+              'device_id': 'device',
+              'peer_id': 'peer',
+              'gateway_mode': 'device_peer',
+              'status': 'connected',
+              ...override,
+            },
+          }),
+        );
+        await request.response.close();
+      });
+      final client = DevicePeerClient(
+        apiBaseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+        accessTokenProvider: () async => 'test-token',
+      );
+      try {
+        expect((await client.refreshSession(expected)).status, 'connected');
+        for (final field in ['user_id', 'device_id', 'peer_id']) {
+          override = {field: 'other'};
+          await expectLater(
+            client.refreshSession(expected),
+            throwsFormatException,
+          );
+        }
+      } finally {
+        client.close();
+        await server.close(force: true);
+      }
+    },
+  );
+
+  test(
     'device-peer API refuses to send bearer tokens over public HTTP',
     () async {
       var tokenRequested = false;

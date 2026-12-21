@@ -32,7 +32,10 @@ function oneRow<T>(value: unknown): T {
 }
 
 export class SupabaseUserDataService implements UserDataService {
-  constructor(private readonly client: SupabaseClient) {}
+  constructor(
+    private readonly client: SupabaseClient,
+    private readonly durableRevocationEnabled = false,
+  ) {}
 
   async getProfile(userId: string): Promise<ProfileRecord | null> {
     const { data, error } = await this.client
@@ -69,13 +72,19 @@ export class SupabaseUserDataService implements UserDataService {
   }
 
   async revokeDevice(userId: string, deviceId: string): Promise<DeviceRecord> {
+    // On M6 this RPC is a mutation. On M8+ it only confirms a completed device saga.
+    if (!this.durableRevocationEnabled) {
+      throw new ApiError(503, 'Durable device revocation is unavailable.', 'revocation_unavailable')
+    }
     const { data, error } = await this.client.rpc('revoke_dataplus_device', {
       p_device_id: deviceId,
     })
     if (error) throwDatabaseError(error)
     const device = oneRow<DeviceRecord>(data)
-    if (device.user_id !== userId) {
-      throw new ApiError(502, 'The data service returned an unexpected owner.', 'upstream_invalid_response')
+    if ((Array.isArray(data) && data.length !== 1) || device.user_id !== userId
+      || device.id !== deviceId.toLowerCase() || device.status !== 'revoked'
+      || typeof device.revoked_at !== 'string' || !Number.isFinite(Date.parse(device.revoked_at))) {
+      throw new ApiError(502, 'Device revocation was not confirmed.', 'upstream_invalid_response')
     }
     return device
   }
@@ -154,7 +163,7 @@ export class SupabaseTokenAuthenticator implements TokenAuthenticator {
     })
     return {
       user: { id: data.user.id, email: data.user.email },
-      data: new SupabaseUserDataService(client),
+      data: new SupabaseUserDataService(client, this.config.wireGuardDevicesEnabled === true),
     }
   }
 }

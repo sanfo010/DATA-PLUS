@@ -42,3 +42,31 @@ test('Supabase authenticator verifies the bearer token through auth.getUser', as
   assert.equal(invalid, null)
   assert.deepEqual(observedAuthorization, ['Bearer signed-test-token', 'Bearer bad-token'])
 })
+
+test('a disabled saga cannot call the legacy device mutation on an older database', async () => {
+  let calls = 0
+  const auth = new SupabaseTokenAuthenticator(config, async input => {
+    if (String(input).endsWith('/auth/v1/user')) return Response.json({ id: 'owner' })
+    calls++
+    return Response.json({ id: 'device', user_id: 'owner', status: 'revoked' })
+  })
+  const context = await auth.authenticate('synthetic-token')
+  assert.ok(context)
+  await assert.rejects(context.data.revokeDevice('owner', 'device'), { code: 'revocation_unavailable' })
+  assert.equal(calls, 0)
+})
+
+test('device revocation confirmation requires a single matching, dated and revoked row', async () => {
+  const confirmed = { id: 'device', user_id: 'owner', status: 'revoked', revoked_at: '2026-01-02T00:00:00Z' }
+  let reply: unknown
+  const auth = new SupabaseTokenAuthenticator({ ...config, wireGuardDevicesEnabled: true }, async input =>
+    Response.json(String(input).endsWith('/auth/v1/user') ? { id: 'owner' } : reply))
+  const context = await auth.authenticate('synthetic-token')
+  assert.ok(context)
+  for (reply of [[confirmed, confirmed], { ...confirmed, id: 'other' }, { ...confirmed, user_id: 'other' },
+    { ...confirmed, status: 'active' }, { ...confirmed, revoked_at: null }, { ...confirmed, revoked_at: 'invalid' }]) {
+    await assert.rejects(context.data.revokeDevice('owner', 'device'), { code: 'upstream_invalid_response' })
+  }
+  reply = confirmed
+  assert.deepEqual(await context.data.revokeDevice('owner', 'device'), confirmed)
+})

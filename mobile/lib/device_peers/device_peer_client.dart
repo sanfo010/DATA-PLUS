@@ -172,7 +172,26 @@ class DevicePeerClient {
 
   Future<DevicePeerSession> getSession(String sessionId) async {
     final response = await _request('/api/v1/device-peer-sessions/$sessionId');
-    return DevicePeerSession.fromJson(response);
+    final session = DevicePeerSession.fromJson(response);
+    if (session.id != sessionId) {
+      throw const FormatException('Unexpected session identifier.');
+    }
+    return session;
+  }
+
+  Future<DevicePeerSession> refreshSession(DevicePeerSession expected) async {
+    final next = await getSession(expected.id);
+    _checkSession(next, expected);
+    return next;
+  }
+
+  void _checkSession(DevicePeerSession next, DevicePeerSession expected) {
+    if (next.id != expected.id ||
+        next.userId != expected.userId ||
+        next.deviceId != expected.deviceId ||
+        next.peerId != expected.peerId) {
+      throw const FormatException('Session identity changed.');
+    }
   }
 
   Future<List<String>> enrolledDeviceIds(String userId) =>
@@ -191,7 +210,9 @@ class DevicePeerClient {
       );
     }
     if (session.status == 'stopped' || session.status == 'failed') {
-      await _identityStore.clearSessionId(userId, deviceId);
+      if (await _identityStore.readSessionId(userId, deviceId) == sessionId) {
+        await _identityStore.clearSessionId(userId, deviceId);
+      }
     }
     return session;
   }
@@ -217,6 +238,13 @@ class DevicePeerClient {
         'Session ownership does not match this device.',
       );
     }
+    if (!const {
+      'connecting',
+      'connected',
+      'authorized',
+    }.contains(session.status)) {
+      throw StateError('La session ne permet pas de démarrer un tunnel.');
+    }
     await _identityStore.saveSessionId(userId, deviceId, session.id);
     var vpnStartRequested = false;
     try {
@@ -234,7 +262,7 @@ class DevicePeerClient {
       );
       final deadline = DateTime.now().add(const Duration(seconds: 20));
       while (DateTime.now().isBefore(deadline)) {
-        final current = await getSession(session.id);
+        final current = await refreshSession(session);
         if (current.status == 'connected') return current;
         if (current.status == 'interrupted' ||
             current.status == 'failed' ||
@@ -263,17 +291,20 @@ class DevicePeerClient {
   }
 
   Future<void> disconnect({
-    required String sessionId,
+    required DevicePeerSession expected,
     required WireGuardFlutterInterface tunnel,
   }) async {
     if (await tunnel.isConnected()) await tunnel.stopVpn();
     final response = await _request(
-      '/api/v1/device-peer-sessions/$sessionId/stop',
+      '/api/v1/device-peer-sessions/${expected.id}/stop',
       method: 'POST',
       body: const {},
     );
     final session = DevicePeerSession.fromJson(response);
-    if (session.status == 'stopped') {
+    _checkSession(session, expected);
+    if (session.status == 'stopped' &&
+        await _identityStore.readSessionId(session.userId, session.deviceId) ==
+            session.id) {
       await _identityStore.clearSessionId(session.userId, session.deviceId);
     }
   }
@@ -284,7 +315,12 @@ class DevicePeerClient {
       method: 'POST',
       body: const {},
     );
-    if (response['status'] != 'revoked') {
+    final revokedAt = response['revoked_at'];
+    if (response['status'] != 'revoked' ||
+        response['id'] != deviceId ||
+        response['user_id'] != userId ||
+        revokedAt is! String ||
+        DateTime.tryParse(revokedAt) == null) {
       throw const FormatException('Device revocation was not confirmed.');
     }
     await _identityStore.delete(userId, deviceId);
@@ -307,6 +343,7 @@ class DevicePeerClient {
     }
     final token = await accessTokenProvider();
     final request = await _httpClient.openUrl(method, uri);
+    request.followRedirects = false;
     request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
     if (body != null) {
       request.headers.contentType = ContentType.json;

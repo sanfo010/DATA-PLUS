@@ -173,6 +173,7 @@ class _AuthenticationGateState extends State<_AuthenticationGate> {
     }
 
     return _DevicePeerScreen(
+      key: ValueKey(session.user.id),
       userId: session.user.id,
       apiBaseUri: apiBaseUri,
       signOut: () => Supabase.instance.client.auth.signOut(),
@@ -339,6 +340,7 @@ class _BackendUnavailableScreen extends StatelessWidget {
 
 class _DevicePeerScreen extends StatefulWidget {
   const _DevicePeerScreen({
+    super.key,
     required this.userId,
     required this.apiBaseUri,
     required this.signOut,
@@ -356,9 +358,12 @@ class _DevicePeerScreenState extends State<_DevicePeerScreen> {
   late final DevicePeerClient _client = DevicePeerClient(
     apiBaseUri: widget.apiBaseUri,
     accessTokenProvider: () async {
-      final token = Supabase.instance.client.auth.currentSession?.accessToken;
-
-      if (token == null || token.isEmpty) {
+      final session = Supabase.instance.client.auth.currentSession;
+      final token = session?.accessToken;
+      if (!mounted ||
+          session?.user.id != widget.userId ||
+          token == null ||
+          token.isEmpty) {
         throw StateError('A current Supabase session is required.');
       }
 
@@ -374,6 +379,7 @@ class _DevicePeerScreenState extends State<_DevicePeerScreen> {
   String? _selectedDeviceId;
   DevicePeerSession? _session;
   Timer? _pollTimer;
+  int _restoreGeneration = 0;
 
   bool _busy = false;
   String? _message;
@@ -420,13 +426,20 @@ class _DevicePeerScreenState extends State<_DevicePeerScreen> {
     final deviceId = _selectedDeviceId;
     if (deviceId == null) return;
 
+    final generation = ++_restoreGeneration;
+    _pollTimer?.cancel();
+    bool isCurrent() =>
+        mounted &&
+        generation == _restoreGeneration &&
+        _selectedDeviceId == deviceId &&
+        !_busy;
     try {
       final session = await _client.restoreSession(
         userId: widget.userId,
         deviceId: deviceId,
       );
 
-      if (!mounted) return;
+      if (!isCurrent()) return;
 
       setState(() {
         _session = session;
@@ -435,13 +448,13 @@ class _DevicePeerScreenState extends State<_DevicePeerScreen> {
 
       _startPolling();
     } on HttpException {
-      if (mounted) {
+      if (isCurrent()) {
         setState(() {
           _error = 'La session n’est pas accessible sur le serveur.';
         });
       }
     } catch (_) {
-      if (mounted) {
+      if (isCurrent()) {
         setState(() {
           _error = 'La restauration de session a échoué.';
         });
@@ -511,7 +524,7 @@ class _DevicePeerScreenState extends State<_DevicePeerScreen> {
     final session = _session;
     if (session == null) return;
 
-    await _client.disconnect(sessionId: session.id, tunnel: _tunnel);
+    await _client.disconnect(expected: session, tunnel: _tunnel);
 
     final updated = await _client.restoreSession(
       userId: widget.userId,
@@ -537,7 +550,7 @@ class _DevicePeerScreenState extends State<_DevicePeerScreen> {
     final session = _session;
 
     if (session != null) {
-      await _client.disconnect(sessionId: session.id, tunnel: _tunnel);
+      await _client.disconnect(expected: session, tunnel: _tunnel);
     }
 
     await _client.revokeDevice(deviceId, widget.userId);
@@ -548,7 +561,7 @@ class _DevicePeerScreenState extends State<_DevicePeerScreen> {
       _deviceIds = _deviceIds.where((id) => id != deviceId).toList();
       _selectedDeviceId = _deviceIds.isEmpty ? null : _deviceIds.last;
       _session = null;
-      _message = 'Appareil révoqué; sa clé locale a été effacée.';
+      _message = 'Appareil révoqué. Sa clé locale a été effacée.';
     });
 
     _startPolling();
@@ -559,7 +572,7 @@ class _DevicePeerScreenState extends State<_DevicePeerScreen> {
       final session = _session;
 
       if (session != null && session.status != 'stopped') {
-        await _client.disconnect(sessionId: session.id, tunnel: _tunnel);
+        await _client.disconnect(expected: session, tunnel: _tunnel);
       }
 
       await widget.signOut();
@@ -573,6 +586,7 @@ class _DevicePeerScreenState extends State<_DevicePeerScreen> {
   }
 
   Future<void> _run(Future<void> Function() action) async {
+    _restoreGeneration++;
     setState(() {
       _busy = true;
       _error = null;
@@ -610,27 +624,39 @@ class _DevicePeerScreenState extends State<_DevicePeerScreen> {
   void _startPolling() {
     _pollTimer?.cancel();
 
-    if (_session == null || _session!.status == 'stopped') return;
+    if (_session == null ||
+        _session!.status == 'stopped' ||
+        _session!.status == 'failed') {
+      return;
+    }
 
-    _pollTimer = Timer.periodic(const Duration(seconds: 5), (_) async {
-      if (_busy || !mounted || _session == null) return;
-
+    var polling = false;
+    _pollTimer = Timer.periodic(const Duration(seconds: 5), (timer) async {
+      final expected = _session;
+      if (_busy || polling || !mounted || expected == null) return;
+      bool stillCurrent() =>
+          mounted &&
+          timer.isActive &&
+          !_busy &&
+          identical(expected, _session) &&
+          _selectedDeviceId == expected.deviceId;
+      polling = true;
       try {
-        final updated = await _client.getSession(_session!.id);
-
-        if (!mounted) return;
+        final updated = await _client.refreshSession(expected);
+        if (!stillCurrent()) return;
 
         setState(() => _session = updated);
 
         if (updated.status == 'stopped' || updated.status == 'failed') {
-          _pollTimer?.cancel();
+          timer.cancel();
         }
       } catch (_) {
-        if (!mounted) return;
-
+        if (!stillCurrent()) return;
         setState(() {
           _error = 'État de session temporairement indisponible.';
         });
+      } finally {
+        polling = false;
       }
     });
   }
