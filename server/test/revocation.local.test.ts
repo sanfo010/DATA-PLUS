@@ -49,6 +49,35 @@ async function fixture() {
   }
 }
 
+test('profile column grants support signup, the web upsert and JWT-scoped backend reads', { skip: !enabled }, async () => {
+  const a = await fixture()
+  const b = await fixture()
+  const { data: original, error } = await a.client.from('profiles').select('*').eq('id', a.uid).single()
+  assert.ifError(error)
+  assert.equal(original?.id, a.uid)
+  const signedIn = new Date().toISOString()
+  assert.ifError((await a.client.from('profiles').update({ last_sign_in_at: signedIn }).eq('id', a.uid)).error)
+  const changes = { id: a.uid, full_name: 'Edited', avatar_url: 'avatar.png' }
+  assert.ifError((await a.client.from('profiles').upsert(changes)).error)
+  const profile = await a.data.getProfile(a.uid)
+  assert.equal(profile?.full_name, changes.full_name)
+  assert.equal(profile?.avatar_url, changes.avatar_url)
+  assert.equal(profile?.created_at, original!.created_at)
+  assert.equal(Date.parse(profile!.last_sign_in_at!), Date.parse(signedIn))
+  const forged = { created_at: '2000-01-01T00:00:00Z' }
+  assert.equal((await a.client.from('profiles').update(forged).eq('id', a.uid)).error?.code, '42501')
+  assert.equal((await a.client.from('profiles').upsert({ ...changes, ...forged })).error?.code, '42501')
+  assert.ifError((await a.client.from('profiles').upsert({ ...changes, avatar_url: null })).error)
+  const after = await a.data.getProfile(a.uid)
+  assert.equal(after?.created_at, original!.created_at)
+  assert.equal(after?.avatar_url, null)
+  assert.equal(await b.data.getProfile(a.uid), null)
+  assert.equal((await b.client.from('profiles').upsert(changes)).error?.code, '42501')
+  assert.equal((await a.client.from('profiles').delete().eq('id', a.uid)).error?.code, '42501')
+  assert.equal((await a.admin.from('profiles').select('id')).error?.code, '42501')
+  assert.equal((await a.data.getProfile(a.uid))?.full_name, changes.full_name)
+})
+
 test('SQL intent precedes removal, stops sessions and survives stale disk data', { skip: !enabled }, async () => {
   const f = await fixture()
   const { peer } = await f.enroll()

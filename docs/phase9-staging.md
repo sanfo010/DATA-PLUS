@@ -11,6 +11,8 @@
 
 ## 2. Précontrôles en lecture seule après autorisation
 
+Si le registre est absent et le schéma correspond à M6, suivre d’abord le [plan de migration M6 vers M9 avec durcissement des profils](phase9-profiles.md). Cette situation exige une autorisation de migration distincte avant les essais fonctionnels. Le projet contient désormais dix fichiers de migration pour la phase 9.
+
 1. Relever les versions dans l’historique des migrations. Comparer les définitions SQL, signatures, droits, déclencheurs et politiques RLS au correctif approuvé. Vérifier en particulier les cibles V2, les attestations, la finalisation, la réservation IP, la création de session et l’inventaire de la passerelle. Si une migration est absente, suspendre la procédure et préparer une demande distincte.
 2. Les fonctions de traitement et l’inventaire sont réservés au backend. Vérifier les droits sans appeler de RPC de mutation. Ne pas exécuter de réinitialisation, de commande de publication de schéma, d’assertions locales avec `dblink`, de script `scripts/phase9/` ou de test local d’intégration contre Staging.
 3. Vérifier l’absence de sessions ouvertes, d’opérations inachevées ou en examen manuel, d’appareils réels et de workers concurrents. **La prise de bail est globale.** Le démarrage du backend peut traiter des opérations déjà présentes. En cas de doute, ne pas démarrer.

@@ -7,6 +7,7 @@ on:
       - ".github/workflows/phase9-validation.yml"
       - "scripts/**"
       - "server/**"
+      - "src/main.ts"
       - "supabase/**"
       - "mobile/**"
       - "package*.json"
@@ -18,6 +19,7 @@ on:
       - ".github/workflows/phase9-validation.yml"
       - "scripts/**"
       - "server/**"
+      - "src/main.ts"
       - "supabase/**"
       - "mobile/**"
       - "package*.json"
@@ -71,7 +73,7 @@ jobs:
           sandbox=$(mktemp -d "$RUNNER_TEMP/dataplus-XXXXXXXX")
           echo "PHASE9_STACK=$sandbox" >> "$GITHUB_ENV"
 
-      - name: Start local Supabase and apply all nine migrations
+      - name: Start local Supabase and apply all ten phase 9 migrations
         run: bash scripts/phase9/start-local.sh
 
       - name: Verify migration history and run guarded SQL assertions

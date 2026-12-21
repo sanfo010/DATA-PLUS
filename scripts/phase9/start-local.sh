@@ -6,7 +6,7 @@ umask 077
 [[ -d "$PHASE9_STACK" && -z "$(ls -A "$PHASE9_STACK")" ]] || exit 2
 node scripts/check-supabase-migration-versions.mjs
 migrations=(supabase/migrations/*.sql)
-[[ ${#migrations[@]} == 9 ]] || { echo 'Expected exactly nine phase 9 migrations.' >&2; exit 1; }
+[[ ${#migrations[@]} == 10 ]] || { echo 'Expected exactly ten phase 9 migrations.' >&2; exit 1; }
 [[ "$(supabase --version)" == 3.6.0 ]]
 repo=$PWD
 cd "$PHASE9_STACK"

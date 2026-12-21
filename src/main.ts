@@ -371,7 +371,7 @@ const formatDate = (date: string) =>
 const getProfile = async (session: Session) => {
   const { data, error } = await supabase
     .from('profiles')
-    .select('*')
+    .select('id,full_name,avatar_url,created_at,last_sign_in_at')
     .eq('id', session.user.id)
     .maybeSingle()
   if (error) throw error
@@ -2011,7 +2011,6 @@ const editProfile = () => {
       id: session.user.id,
       full_name: name,
       avatar_url: avatarUrl?.startsWith('data:') ? null : avatarUrl,
-      created_at: session.user.created_at,
     })
     if (profileError) {
       console.error('Could not save profile row:', profileError)

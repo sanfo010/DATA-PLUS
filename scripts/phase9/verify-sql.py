@@ -29,17 +29,18 @@ applied = subprocess.check_output(
     env=env, text=True,
 ).splitlines()
 expected = sorted(p.name.split("_", 1)[0] for p in Path("supabase/migrations").glob("*.sql"))
-if len(expected) != 9 or applied != expected:
-    raise SystemExit("The PostgreSQL migration history does not match the nine repository versions.")
-print("Verified all nine migration versions in PostgreSQL.")
+if len(expected) != 10 or applied != expected:
+    raise SystemExit("The PostgreSQL migration history does not match the ten repository versions.")
+print("Verified all ten migration versions in PostgreSQL.")
 # Errors from dblink can contain connection parameters. Keep raw diagnostics off CI logs.
-result = subprocess.run(
-    psql + ["--file", "supabase/tests/wireguard_peer_revocation_saga.test.sql"],
-    capture_output=True, env=env, text=True,
-)
-if result.returncode or not result.stdout.rstrip().endswith("ROLLBACK"):
-    for line in result.stderr.splitlines():
-        if line.startswith("psql:"):
-            print(line.split(":", 3)[0:3])
-    raise SystemExit("Revocation SQL assertions failed.")
-print("Revocation assertions and test rollback completed.")
+for suite in ("profiles_permissions", "wireguard_peer_revocation_saga"):
+    result = subprocess.run(
+        psql + ["--file", f"supabase/tests/{suite}.test.sql"],
+        capture_output=True, env=env, text=True,
+    )
+    if result.returncode or not result.stdout.rstrip().endswith("ROLLBACK"):
+        for line in result.stderr.splitlines():
+            if line.startswith("psql:"):
+                print(line.split(":", 3)[0:3])
+        raise SystemExit(f"{suite} SQL assertions failed.")
+    print(f"{suite} assertions and test rollback completed.")
