@@ -26,9 +26,12 @@ node --import tsx --test labs/quota/ledger.test.ts
 pg_ctl -D "$lab/data" -m fast -w stop >/dev/null
 start
 node --import tsx labs/quota/restart.ts
-node --import tsx --test labs/quota/traffic.test.ts
+node --import tsx --test labs/quota/traffic.test.ts labs/quota/packet-limit.test.ts
 case "${1:-}" in
-  --native) bash scripts/phase9/native.sh --quota-lab ;;
+  --native)
+    bash scripts/phase9/native.sh --quota-lab
+    bash scripts/phase9/native.sh --packet-limit
+    ;;
   --userspace) bash scripts/phase9/userspace.sh --quota-lab ;;
   "") ;;
   *) exit 2 ;;

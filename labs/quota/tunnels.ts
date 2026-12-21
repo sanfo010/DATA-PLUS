@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
+import { limits, packetRules, readCounters as readIpCounters } from './packet-limit.js'
 import { sql } from './postgres.js'
 import { measure, reserve, stopIfNeeded } from './traffic.js'
 
@@ -11,6 +12,8 @@ const root = process.argv[2]
 const match = /^\/tmp\/dataplus-(wg|go)\.([a-zA-Z0-9]{8})$/.exec(root)
 if (!match) throw new Error('Requires an isolated network lab')
 const native = match[1] === 'wg'
+const limited = process.argv[3] === '--packet-limit'
+if (limited && !native) throw new Error('IP quota requires native namespaces')
 const tag = match[2]
 const key = (name: string) => readFileSync(root + '/' + name + '.pub', 'utf8').trim()
 const gateway = key('devices/server')
@@ -24,8 +27,8 @@ const device = (name: 'a' | 'b', ip: string) => ({
   session: randomUUID(),
   owner: randomUUID(),
 })
-const a = device('a', '10.78.0.10'),
-  b = device('b', '10.78.0.11')
+const a = device('a', limits.a.ip),
+  b = device('b', limits.b.ip)
 type Device = typeof a
 const ns = (name: string) => ['-n', 'ip', 'netns', 'exec', 'dp9-' + tag + '-' + name]
 function invoke(name: string, ...args: string[]) {
@@ -42,7 +45,7 @@ const remove = (peer: string) => {
 }
 const dual = native ? null : spawn(root + '/bin/dual', [], { cwd: root, stdio: ['pipe', 'pipe', 'inherit'] })
 const lines = dual && createInterface({ input: dual.stdout })[Symbol.asyncIterator]()
-async function ping(d: Device, expected: 'blocked' | 'received') {
+async function ping(d: Device, expected: 'blocked' | 'received', count = 2) {
   if (dual && lines) {
     dual.stdin.write(d.name + ' ' + d.ip + '\n')
     assert.equal((await lines.next()).value, expected)
@@ -53,31 +56,90 @@ async function ping(d: Device, expected: 'blocked' | 'received') {
   assert.match(invoke(d.name, 'ip', 'route', 'get', '10.78.0.1'), /dev wgclient\b/)
   const r = spawnSync(
     'sudo',
-    [...ns(d.name), 'env', 'LC_ALL=C', 'ping', '-I', 'wgclient', '-n', '-c', '2', '-W', '2', '10.78.0.1'],
+    [
+      ...ns(d.name),
+      'env',
+      'LC_ALL=C',
+      'ping',
+      '-I',
+      'wgclient',
+      '-n',
+      '-s',
+      '56',
+      '-i',
+      '0.2',
+      '-c',
+      String(count),
+      '-W',
+      '2',
+      '10.78.0.1',
+    ],
     { encoding: 'utf8', timeout: 10000 },
   )
   assert.equal(r.stderr, '')
   assert.equal(r.status, expected === 'received' ? 0 : 1)
-  assert.match(
-    r.stdout,
-    expected === 'received'
-      ? /2 packets transmitted, 2 received, 0% packet loss/
-      : /2 packets transmitted, 0 received, 100% packet loss/,
-  )
+  const stats = expected === 'received' ? `${count} received, 0% packet loss` : '0 received, 100% packet loss'
+  assert.ok(r.stdout.split('\n').some((line) => line.startsWith(`${count} packets transmitted, ${stats}`)))
+}
+
+function installPacketLimit() {
+  assert.equal(invoke('g', 'ip', 'netns', 'identify'), 'dp9-' + tag + '-g')
+  assert.equal(invoke('g', 'ip', 'route', 'show', 'default'), '')
+  // One atomic batch in the disposable gateway, before any peer or route is enabled.
+  const apply = spawnSync('sudo', [...ns('g'), 'nft', '-f', '-'], {
+    input: packetRules(),
+    encoding: 'utf8',
+    timeout: 10000,
+  })
+  assert.equal(apply.status, 0, apply.stderr)
+}
+
+async function checkPacketLimit() {
+  const read = () => readIpCounters(invoke('g', 'nft', '-j', 'list', 'table', 'inet', 'dpquota'))
+  // Two echo requests and two replies, each 20 IPv4 + 8 ICMP + 56 payload bytes.
+  const initial = { rx: 168, tx: 168, blocked: 0, drops: 0 }
+  assert.deepEqual(read(), { a: initial, b: initial })
+  await ping(a, 'blocked', 20)
+  await ping(b, 'received')
+  assert.deepEqual(read(), {
+    a: { ...initial, blocked: 1680, drops: 20 },
+    b: { ...initial, rx: 336, tx: 336 },
+  })
+  console.log('PASS IP limit A accepted 336 of 350 bytes, denied 20 packets (1680 bytes), B accepted 672')
+
+  // Reconnect both tunnels without reloading rules or removing the authorized peers.
+  for (const d of [a, b]) invoke(d.name, 'ip', 'link', 'set', 'wgclient', 'down')
+  invoke('g', 'ip', 'link', 'set', 'wgdpdev0', 'down')
+  invoke('g', 'ip', 'link', 'set', 'wgdpdev0', 'up')
+  assert.equal(show('public-key') === gateway, true)
+  const peers = show('peers').split('\n')
+  for (const d of [a, b]) {
+    assert.ok(peers.includes(d.key))
+    invoke(d.name, 'ip', 'link', 'set', 'wgclient', 'up')
+    invoke(d.name, 'ip', 'route', 'replace', '10.78.0.1/32', 'dev', 'wgclient', 'src', d.ip)
+  }
+  await ping(a, 'blocked')
+  await ping(b, 'received')
+  assert.deepEqual(read(), {
+    a: { ...initial, blocked: 1848, drops: 22 },
+    b: { ...initial, rx: 504, tx: 504 },
+  })
+  console.log('PASS after interface restart A still capped (22 drops), B still reachable (1008 bytes)')
 }
 
 try {
   if (lines) assert.equal((await lines.next()).value, 'READY')
   if (native) {
+    if (limited) installPacketLimit()
     invoke('g', 'ip', 'link', 'add', 'wgdpdev0', 'type', 'wireguard')
     invoke('g', 'ip', 'addr', 'add', '10.78.0.1/24', 'dev', 'wgdpdev0')
     invoke('g', 'ip', 'link', 'set', 'wgdpdev0', 'up')
   }
   invoke('g', 'wg', 'set', 'wgdpdev0', 'private-key', root + '/devices/server.key', 'listen-port', '51821')
   for (const d of [a, b]) {
-    await sql("insert into meter.wallet(owner_id,credit) values (:'u',1000000)", { u: d.owner })
+    if (!limited) await sql("insert into meter.wallet(owner_id,credit) values (:'u',1000000)", { u: d.owner })
     invoke('g', 'wg', 'set', 'wgdpdev0', 'peer', d.key, 'allowed-ips', d.ip + '/32')
-    assert.equal(await reserve(d, d.owner, d === a ? 64n : 500000n, show), 'active')
+    if (!limited) assert.equal(await reserve(d, d.owner, d === a ? 64n : 500000n, show), 'active')
     const endpoint = native ? (d === a ? '192.0.2.1:51821' : '192.0.2.5:51821') : '127.0.0.1:1'
     invoke(
       d.name,
@@ -101,6 +163,17 @@ try {
     await ping(d, 'received')
   }
   console.log('PASS both clients reached gateway before threshold processing')
+  if (limited) await checkPacketLimit()
+  else await checkWallet()
+} finally {
+  if (dual && dual.exitCode === null) {
+    const closed = once(dual, 'exit')
+    dual.stdin.end('end\n')
+    assert.equal((await closed)[0], 0)
+  }
+}
+
+async function checkWallet() {
   const send = measure(a, 1n, show)
   assert.equal(await send(), 'stop_required')
   assert.equal(await send(), 'stop_required')
@@ -154,10 +227,4 @@ try {
   )
   assert.equal(show('peers'), '')
   console.log('PASS A denied, B still usable, unused bytes returned after verified removal')
-} finally {
-  if (dual && dual.exitCode === null) {
-    const closed = once(dual, 'exit')
-    dual.stdin.end('end\n')
-    assert.equal((await closed)[0], 0)
-  }
 }

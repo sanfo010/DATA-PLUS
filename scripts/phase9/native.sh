@@ -2,7 +2,7 @@
 # Dedicated Linux VM only. No host routes, default routes, NAT or external endpoints.
 set -euo pipefail
 umask 077
-if [[ ${1:-} == --quota-lab ]]; then
+if [[ ${1:-} == --quota-lab || ${1:-} == --packet-limit ]]; then
   : "${QUOTA_SOCKET:?Missing disposable quota database}"
 else
   : "${PHASE9_STACK:?Missing disposable local stack}"
@@ -59,11 +59,12 @@ for ns in "${namespaces[@]}"; do
   routes=$(sudo -n ip -n "$ns" route show default)
   [[ -z "$routes" ]]
 done
-if [[ ${1:-} == --quota-lab ]]; then
+if [[ ${1:-} == --quota-lab || ${1:-} == --packet-limit ]]; then
   mkdir "$lab/devices"
   wg genkey > "$lab/devices/server.key"
   wg pubkey < "$lab/devices/server.key" > "$lab/devices/server.pub"
-  node --import tsx labs/quota/tunnels.ts "$lab"
+  if [[ $1 == --packet-limit ]]; then nft --version; fi
+  node --import tsx labs/quota/tunnels.ts "$lab" "$1"
   exit 0
 fi
 # Only the private storage directory differs from the production scripts.
