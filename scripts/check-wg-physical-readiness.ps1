@@ -16,36 +16,24 @@ if ($wg) {
   Write-Host 'INFO: wg.exe is not on PATH; use the official WireGuard app or add the tools directory'
 }
 
-$distribution = & wsl.exe --list --quiet 2>$null
-$ubuntu = $distribution | Where-Object { $_.Trim() -eq 'Ubuntu' }
-if (-not $ubuntu) {
-  Write-Host 'FAIL: Ubuntu WSL distribution is unavailable'
-  exit 1
-}
-Write-Host 'PASS: Ubuntu WSL distribution is available'
-
-& wsl.exe --distribution Ubuntu -- bash -lc 'command -v wg >/dev/null'
-if ($LASTEXITCODE -ne 0) {
-  Write-Host 'FAIL: wireguard-tools is unavailable inside Ubuntu'
-  exit 1
-}
-Write-Host 'PASS: wireguard-tools is available inside Ubuntu'
-
-$interfaceExists = $false
+# A failed WSL launch, empty output or failed ip query must never count as
+# evidence of a stopped interface. Avoid parsing the UTF-16 distro list.
+$check = 'set -e; grep -qi microsoft-standard-WSL2 /proc/sys/kernel/osrelease; command -v wg >/dev/null; ip link show >/dev/null; test -d /sys/class/net/lo; if test -e /sys/class/net/wgdpdev0 || test -e /sys/class/net/wgdataplus; then echo busy; else echo clear; fi'
 try {
-  $interfaceState = (& wsl.exe --distribution Ubuntu -- bash -lc 'ip link show dev wgdpdev0 >/dev/null 2>&1 && echo running || echo stopped' 2>$null | Out-String).Trim()
+  $state = (& wsl.exe --distribution Ubuntu --exec bash -ec $check | Out-String).Trim()
+  if ($LASTEXITCODE -ne 0) { throw 'WSL probe failed' }
 } catch {
-  $interfaceState = 'unknown'
+  Write-Host 'FAIL - Unable to verify the Ubuntu WSL2 kernel, wg, ip and interface inventory.'
+  exit 1
 }
-if ($interfaceState -eq 'running') {
-  $interfaceExists = $true
-  Write-Host 'INFO: wgdpdev0 is currently running'
-} elseif ($interfaceState -eq 'unknown') {
-  Write-Host 'INFO: wgdpdev0 state could not be confirmed'
-} else {
-  Write-Host 'PASS: wgdpdev0 is currently stopped'
+if ($state -eq 'busy') {
+  Write-Host 'STOP - A lab interface already exists. Its state has been preserved.'
+  exit 2
 }
-
-Write-Host 'LAB: no Internet forwarding, NAT or Windows route is modified by this check'
-Write-Host 'NEXT: provision through the authenticated native enrollment route with a public key only'
+if ($state -ne 'clear') {
+  Write-Host 'FAIL - The state of the lab interfaces is unknown.'
+  exit 1
+}
+Write-Host 'PASS - Ubuntu WSL2, wg and ip are available. Neither lab interface is present.'
+Write-Host 'No route or firewall rule changed. Physical connectivity remains untested.'
 exit 0
