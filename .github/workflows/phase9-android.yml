@@ -2,9 +2,10 @@ name: Phase 9 - offline Android test APK
 
 on:
   push:
-    branches: [phase9/durable-revocation]
+    branches: [phase9/durable-revocation, phase9/validation-lab]
     paths:
       - ".github/workflows/phase9-android.yml"
+      - "scripts/phase9/android-emulator.sh"
       - "mobile/android/**"
       - "mobile/lib/**"
       - "mobile/pubspec.*"
@@ -60,4 +61,8 @@ jobs:
             mobile/build/app/outputs/flutter-apk/SHA256SUMS
           if-no-files-found: error
           compression-level: 0
-          retention-days: 1
+          retention-days: 3
+      - name: Install and cold-start twice on a disposable Android 14 emulator
+        timeout-minutes: 12
+        working-directory: .
+        run: bash scripts/phase9/android-emulator.sh
