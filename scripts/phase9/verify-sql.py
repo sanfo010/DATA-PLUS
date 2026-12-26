@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from urllib.parse import unquote, urlsplit
 
 project = Path(os.environ["PHASE9_STACK"]).resolve(strict=True)
@@ -24,6 +25,23 @@ env = {
     + "-c dataplus.local_sql_test_password=" + password,
 }
 psql = ["psql", "-X", "-w", "--set", "ON_ERROR_STOP=1"]
+if sys.argv[1:] == ["--empty-rehearsal"]:
+    script = Path("scripts/phase9/rehearse-upgrade.sql")
+    files = [Path(line.split()[-1]).name for line in script.read_text().splitlines()
+             if line.startswith(r"\ir ")]
+    if len(files) != 10 or files != sorted(p.name for p in Path("supabase/migrations").glob("*.sql")):
+        raise SystemExit("Rehearse exactly the ten repository migrations in order.")
+    result = subprocess.run(psql + ["--file", str(script)], capture_output=True, env=env, text=True)
+    if (result.returncode or "PHASE9_UPGRADE_AND_ROLLBACK_OK" not in result.stdout.splitlines()
+            or not result.stdout.rstrip().endswith("ROLLBACK")):
+        for line in result.stderr.splitlines():
+            if line.startswith("psql:") and "ERROR:" in line:
+                print(line.split(":", 3)[:3])
+        raise SystemExit("Local upgrade rehearsal failed.")
+    print("PASS M6 to M10, nine populated tables preserved, legacy peer unbound, rolled back to M6.")
+    sys.exit(0)
+if len(sys.argv) != 1:
+    raise SystemExit("Unexpected arguments.")
 applied = subprocess.check_output(
     psql + ["-Atc", "select version from supabase_migrations.schema_migrations order by version"],
     env=env, text=True,

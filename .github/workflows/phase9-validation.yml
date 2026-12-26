@@ -14,7 +14,7 @@ on:
       - "tsconfig*.json"
   push:
     # workflow_dispatch is unavailable until the workflow exists on the default branch.
-    branches: [main, phase9/durable-revocation]
+    branches: [main, phase9/durable-revocation, phase9/validation-lab]
     paths:
       - ".github/workflows/phase9-validation.yml"
       - "scripts/**"
@@ -60,6 +60,7 @@ jobs:
       - name: Build and check test drivers
         run: |
           npm ci --no-fund --no-audit
+          npm run test:web
           npm run build
           node_modules/.bin/tsc --ignoreConfig --noEmit --target es2022 --strict --module nodenext \
             --skipLibCheck --types node server/src/express.d.ts scripts/phase9/*.ts
@@ -72,6 +73,15 @@ jobs:
         run: |
           sandbox=$(mktemp -d "$RUNNER_TEMP/dataplus-XXXXXXXX")
           echo "PHASE9_STACK=$sandbox" >> "$GITHUB_ENV"
+
+      - name: Rehearse M6 upgrade and rollback with synthetic rows on an empty local project
+        run: |
+          set -euo pipefail
+          export PHASE9_STACK
+          PHASE9_STACK=$(mktemp -d "$RUNNER_TEMP/rehearsal-XXXXXXXX")
+          trap '(cd "$PHASE9_STACK" && supabase stop >stop.log 2>&1)' EXIT
+          bash scripts/phase9/start-local.sh --empty-rehearsal
+          python3 scripts/phase9/verify-sql.py --empty-rehearsal
 
       - name: Start local Supabase and apply all ten phase 9 migrations
         run: bash scripts/phase9/start-local.sh

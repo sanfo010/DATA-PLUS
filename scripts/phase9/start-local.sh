@@ -12,7 +12,11 @@ repo=$PWD
 cd "$PHASE9_STACK"
 supabase init
 mkdir -p supabase/migrations
-cp "$repo"/supabase/migrations/*.sql supabase/migrations/
+case "${1:-}" in
+  '') cp "$repo"/supabase/migrations/*.sql supabase/migrations/ ;;
+  --empty-rehearsal) : ;; # The SQL test installs all ten in a rolled-back transaction.
+  *) exit 2 ;;
+esac
 # The CLI may print local credentials. Do not send its output to the Actions log.
 if ! supabase start --runtime native --preparation on-demand \
     --exclude realtime,functions,studio,mail,analytics,pooler >start.log 2>&1; then
