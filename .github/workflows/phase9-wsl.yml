@@ -1,0 +1,55 @@
+name: Phase 9 - Windows and WSL2
+on:
+  push:
+    branches: [phase9/validation-lab]
+    paths:
+      - '.github/workflows/phase9-wsl.yml'
+      - 'scripts/phase9/windows-*'
+      - 'scripts/*device*.sh'
+      - 'server/test/wsl-device-peers.integration.test.ts'
+      - 'server/src/gateway-wsl-devices.ts'
+      - 'mobile/test/wireguard_key_generator_wsl_integration_test.dart'
+permissions:
+  contents: read
+jobs:
+  isolated-wsl:
+    if: github.event.repository.private == false
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Require a working WSL2 kernel on this disposable host
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference = 'Stop'
+          wsl.exe --version
+          if ($LASTEXITCODE) { throw 'WSL unavailable' }
+          wsl.exe --install --distribution Ubuntu --web-download --no-launch
+          if ($LASTEXITCODE) { throw 'Cannot provision Ubuntu on this runner' }
+          wsl.exe -d Ubuntu -u root --exec uname -r
+          if ($LASTEXITCODE) { throw 'Cannot boot Ubuntu' }
+          wsl.exe -d Ubuntu -u root --exec grep -qi microsoft-standard-WSL2 /proc/sys/kernel/osrelease
+          if ($LASTEXITCODE) { throw 'A real WSL2 kernel is required' }
+          wsl.exe -d Ubuntu -u root --exec bash -ec 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get -y -qq install --no-install-recommends iproute2 wireguard-tools util-linux iputils-ping'
+          if ($LASTEXITCODE) { throw 'Cannot install WSL tools' }
+          wsl.exe -d Ubuntu -u root --exec unshare --net -- bash -ec 'ip link add dev probe type wireguard && wg show probe peers'
+          if ($LASTEXITCODE) { throw 'Native WireGuard unavailable in WSL2' }
+      - name: Keep the Linux scripts in LF
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          flutter-version: '3.44.4'
+          channel: stable
+          cache: false
+      - run: npm ci --no-fund --no-audit
+      - name: Exercise three Dart process transports and the two-peer Node adapter
+        run: node scripts/phase9/windows-wsl.mjs --isolated-lab
