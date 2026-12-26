@@ -1,31 +1,51 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { readFileSync } from 'node:fs'
 import { runTraffic, type TrafficLab } from './traffic.js'
 
-const root = process.argv[2]
+const windows = process.argv[2] === '--hosted-wsl'
+const wsl = ['--distribution', 'Ubuntu', '--user', 'root', '--exec']
+function host(...args: string[]) {
+  if (process.platform !== 'win32' || process.env.GITHUB_ACTIONS !== 'true'
+    || process.env.RUNNER_ENVIRONMENT !== 'github-hosted'
+    || process.env.GITHUB_REPOSITORY !== 'sanfo010/DATA-PLUS'
+    || process.env.GITHUB_WORKFLOW !== 'Phase 9 - Windows WSL2 traffic and recovery') {
+    throw new Error('Only the dedicated hosted Windows job may restart its temporary Ubuntu.')
+  }
+  const result = spawnSync('wsl.exe', args, { encoding: 'utf8', timeout: 45_000 })
+  if (result.status !== 0) throw new Error('WSL lifecycle step failed: ' + args.at(-1) + ' / ' + result.stderr.slice(-300))
+  return result.stdout.trim()
+}
+if (windows) host(...wsl, 'bash', 'scripts/phase9/windows-network.sh', 'initial')
+const root = windows ? '/root/phase9' : process.argv[2]
 const match = /^\/tmp\/dataplus-wg\.([A-Za-z0-9]{8})$/.exec(root)
-if (!match) throw new Error('Missing temporary native laboratory.')
-const ns = (name: string) => ['-n', 'ip', 'netns', 'exec', 'dp9-' + match[1] + '-' + name]
+if (!windows && !match) throw new Error('Missing temporary native laboratory.')
+const runner = windows ? 'wsl.exe' : 'sudo'
+const ns = (name: string) => windows
+  ? [...wsl, 'ip', 'netns', 'exec', 'dp9-' + name]
+  : ['-n', 'ip', 'netns', 'exec', 'dp9-' + match![1] + '-' + name]
 const scripts = root + '/scripts'
 function invoke(name: string, ...args: string[]) {
-  const result = spawnSync('sudo', [...ns(name), ...args], { encoding: 'utf8', timeout: 15_000 })
+  const result = spawnSync(runner, [...ns(name), ...args], { encoding: 'utf8', timeout: 15_000 })
   if (result.status !== 0) throw new Error('Native lab command failed: ' + args[0] + ' in ' + name)
   return result.stdout.trim()
 }
-const publicKey = (name: string) => readFileSync(root + '/' + name + '.pub', 'utf8').trim()
+const publicKey = (name: string) => windows ? host(...wsl, 'cat', root + '/' + name + '.pub')
+  : readFileSync(root + '/' + name + '.pub', 'utf8').trim()
 const endpoint = (name: string) => (name === 'a' ? '192.0.2.1' : '192.0.2.5') + ':51821'
 const serverIp = '10.78.0.1'
 const registered = new Map<string, string>()
 
 const native: TrafficLab = {
-  control: { bash: ['sudo', ...ns('g'), 'bash'], scripts },
+  control: { bash: [runner, ...ns('g'), 'bash'], scripts },
   publicKey,
   async connect(name, ip, server) {
     if (registered.has(name)) {
       // Reset only the client handshake, preserving its key, address and underlay.
       assert.ok(registered.get(name) === server)
-      invoke(name, 'wg', 'set', 'wgclient', 'peer', server, 'remove')
+      // A restarted WSL distribution has fresh client interfaces.
+      if (!windows) invoke(name, 'wg', 'set', 'wgclient', 'peer', server, 'remove')
     }
     invoke(name, 'wg', 'set', 'wgclient', 'private-key', root + '/' + name + '.key',
       'peer', server, 'allowed-ips', serverIp + '/32', 'endpoint', endpoint(name))
@@ -39,7 +59,7 @@ const native: TrafficLab = {
     assert.ok(invoke(name, 'wg', 'show', 'wgclient', 'public-key') === publicKey(name))
     assert.ok(invoke(name, 'wg', 'show', 'wgclient', 'peers') === registered.get(name))
     assert.match(invoke(name, 'ip', 'route', 'get', serverIp), /dev wgclient\b/)
-    const ping = spawnSync('sudo', [...ns(name), 'env', 'LC_ALL=C', 'ping', '-n', '-I', 'wgclient',
+    const ping = spawnSync(runner, [...ns(name), 'env', 'LC_ALL=C', 'ping', '-n', '-I', 'wgclient',
       '-c', '2', '-W', '2', serverIp], { encoding: 'utf8', timeout: 10_000 })
     if (expected === 'blocked') {
       assert.equal(ping.status, 1, 'Expected no ICMP answers on the revoked tunnel')
@@ -57,6 +77,13 @@ const native: TrafficLab = {
   },
   async restart(id) {
     assert.match(id, /^[a-f0-9-]{36}$/)
+    if (windows) {
+      host('--terminate', 'Ubuntu')
+      await sleep(3000)
+      host(...wsl, 'bash', 'scripts/phase9/windows-network.sh', 'restart', id)
+      console.log('PASS distinct WSL2 process namespace after restarting the gateway distribution')
+      return
+    }
     invoke('g', 'bash', scripts + '/stop-wg-device-gateway.sh')
     assert.equal(invoke('g', 'wg', 'show', 'interfaces'), '')
     // Even without the local marker, SQL must prevent reloading A.

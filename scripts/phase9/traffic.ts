@@ -23,8 +23,13 @@ export interface TrafficLab {
 
 function localConfig() {
   const cwd = process.env.PHASE9_STACK
-  if (!cwd) throw new Error('Missing disposable stack directory.')
-  const status = spawnSync('supabase', ['status', '--env', '--output-format', 'json'], { cwd, encoding: 'utf8' })
+  const hostedWSL = process.platform === 'win32' && process.env.RUNNER_ENVIRONMENT === 'github-hosted'
+    && process.env.GITHUB_WORKFLOW === 'Phase 9 - Windows WSL2 traffic and recovery'
+  if (!hostedWSL && !cwd) throw new Error('Missing disposable stack directory.')
+  const status = hostedWSL
+    ? spawnSync('wsl.exe', ['-d', 'Ubuntu-24.04', '-u', 'dp9', '--exec', 'bash',
+      'scripts/phase9/windows-stack.sh', 'status'], { encoding: 'utf8', timeout: 30_000 })
+    : spawnSync('supabase', ['status', '--env', '--output-format', 'json'], { cwd, encoding: 'utf8' })
   if (status.status !== 0) throw new Error('Supabase local status failed.')
   let stack
   try {
