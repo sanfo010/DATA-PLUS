@@ -52,12 +52,15 @@ class _UsbTestState extends State<UsbTest> {
     RawDatagramSocket? probe;
     var stage = 'liaison USB';
     var requested = false;
+    var mayHaveWritten = false;
+    var missingTicket = false;
     var stopped = true;
     var removed = true;
     var stats = '';
     try {
       final nonce = await bridge.invokeMethod<String>('nonce');
       if (nonce == null || !RegExp(r'^[a-f0-9]{32}$').hasMatch(nonce)) {
+        missingTicket = true;
         throw StateError('Start from PC');
       }
       if (await bridge.invokeMethod<bool>('active') != false) {
@@ -66,6 +69,8 @@ class _UsbTestState extends State<UsbTest> {
       }
       stage = 'identité locale';
       final pair = await WireGuardKeyGenerator().generate();
+      // A save can fail after persisting the key but before updating the index.
+      mayHaveWritten = true;
       await store.save(user, device, StoredWireGuardIdentity(
           publicKey: pair.publicKey, privateKey: pair.privateKey));
       final saved = await store.read(user, device);
@@ -200,10 +205,12 @@ PersistentKeepalive = 0
           stopped = await bridge.invokeMethod<bool>('active') == false;
         } catch (_) {stopped = false;}
       }
-      try {
-        await store.delete(user, device);
-        removed = await store.read(user, device) == null;
-      } catch (_) {removed = false;}
+      if (mayHaveWritten) {
+        try {
+          await store.delete(user, device);
+          removed = await store.read(user, device) == null;
+        } catch (_) {removed = false;}
+      }
       passed = stats.isNotEmpty && stopped && removed;
       try {
         control?.writeln(passed ? 'CLOSED' : 'ERROR');
@@ -215,7 +222,9 @@ PersistentKeepalive = 0
       if (!stopped) {
         show('Arrêt à vérifier', 'Ouvre les réglages VPN Android et déconnecte uniquement DataPlus USB si nécessaire.');
       } else if (!removed) {
-        show('Nettoyage incomplet', 'La suppression de la clé de test locale reste à vérifier.');
+        show('Nettoyage incomplet', 'Étape – $stage. La suppression de la clé de test locale reste à vérifier.');
+      } else if (missingTicket) {
+        show('Relance depuis le PC', 'Ferme cette application et utilise le lanceur USB sur le PC. Aucune clé créée pendant cet essai.');
       } else if (passed) {
         show('Test réussi', '$stats VPN arrêté et clé de test supprimée.');
       } else {

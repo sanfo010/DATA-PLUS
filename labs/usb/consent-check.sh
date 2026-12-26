@@ -73,7 +73,28 @@ if [[ "$focus" != *com.android.vpndialogs/* ]]; then
   exit 1
 fi
 echo 'ADB reverse, ticket, secure storage and gateway exchange reached OS consent.'
-device shell input keyevent KEYCODE_BACK
+# The VPN prompt ignores Back on some API 34 images. Only cancel when the
+# actual negative button is exposed, with a matching package and caption.
+sleep 2
+device shell uiautomator dump /sdcard/consent.xml >/dev/null
+device exec-out cat /sdcard/consent.xml >"$RUNNER_TEMP/consent.xml"
+position=$(python3 - "$RUNNER_TEMP/consent.xml" <<'PY'
+import re, sys
+import xml.etree.ElementTree as ET
+buttons = [n for n in ET.parse(sys.argv[1]).iter('node')
+           if n.get('package') == 'com.android.vpndialogs'
+           and n.get('text', '').upper() == 'CANCEL'
+           and n.get('resource-id') == 'android:id/button2'
+           and n.get('enabled') == 'true']
+assert len(buttons) == 1
+x1, y1, x2, y2 = map(int, re.findall(r'\d+', buttons[0].get('bounds')))
+print((x1+x2)//2, (y1+y2)//2)
+PY
+)
+read -r x y <<<"$position"
+focus=$(device shell dumpsys window | grep mCurrentFocus || true)
+[[ "$focus" == *com.android.vpndialogs/* ]] || exit 1
+device shell input tap "$x" "$y"
 wait_message 'interrompu'
 [[ "$screen" != *incomplet* && "$screen" == *autorisation* ]]
 device reverse --remove tcp:38719

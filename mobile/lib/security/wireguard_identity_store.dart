@@ -171,10 +171,13 @@ class WireGuardIdentityStore implements WireGuardIdentityVault {
     await _storage.delete(key: _identityKey(userId, deviceId));
     await clearSessionId(userId, deviceId);
     final deviceIds = await listDeviceIds(userId);
-    deviceIds.remove(deviceId);
+    // A new installation has no index. Its empty list is immutable. Repeated
+    // cleanup must still remove any orphaned key and session above.
+    if (!deviceIds.contains(deviceId)) return;
+    final remaining = deviceIds.where((id) => id != deviceId).toList();
     await _storage.write(
       key: _deviceListKey(userId),
-      value: jsonEncode(deviceIds),
+      value: jsonEncode(remaining),
     );
   }
 }

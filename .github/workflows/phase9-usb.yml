@@ -8,6 +8,8 @@ on:
       - "labs/usb/usb_lab.dart"
       - "labs/usb/MainActivity.kt"
       - "labs/usb/screen.sh"
+      - "labs/usb/consent-check.sh"
+      - "labs/usb/test-button.py"
       - "labs/usb/prepare.py"
       - "mobile/android/**"
       - "mobile/lib/**"
@@ -63,7 +65,7 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 3
-      - name: Install and cold-start twice on a disposable Android 14 emulator
+      - name: Check both launches, PC start and VPN refusal on disposable Android 14
         timeout-minutes: 12
         working-directory: .
-        run: bash labs/usb/screen.sh
+        run: bash -c 'source labs/usb/screen.sh; source labs/usb/consent-check.sh'

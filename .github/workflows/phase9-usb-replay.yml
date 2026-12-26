@@ -22,7 +22,7 @@ jobs:
           out="$RUNNER_TEMP/usb-build/build/app/outputs/flutter-apk"
           gh run download 51884031859 --name dataplus-phase9-usb --dir "$out"
           echo "ebcf9a1b910d2730a50cf51dc433789d460d327c4a3acf5b973366756a709d53  $out/app-release.apk" | sha256sum --check
-      - name: Reproduce manual launch then verify PC start and denial
+      - name: Reproduce manual launch then verify PC start and explicit cancellation
         env:
           USB_ORIGINAL: '1'
         run: bash -c 'source labs/usb/screen.sh; source labs/usb/consent-check.sh'
