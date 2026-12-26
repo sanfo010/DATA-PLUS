@@ -4,6 +4,7 @@ on:
     branches: [phase9/validation-lab]
     paths:
       - 'labs/usb/*.go'
+      - 'labs/usb/check-gateway.cjs'
       - '.github/workflows/phase9-usb-gateway.yml'
       - 'scripts/phase9/userspace/go.*'
 permissions:
@@ -34,7 +35,26 @@ jobs:
           gofmt -w *.go
           go test -mod=readonly -timeout 40s -v .
           go build -mod=readonly -trimpath -ldflags "-s -w" -o gateway.exe .
-          sha256sum gateway.exe | tee SHA256SUMS
+          node "$GITHUB_WORKSPACE/labs/usb/check-gateway.cjs"
+          python - <<'PY'
+          from pathlib import Path
+          import subprocess
+          def go(*args):
+              return subprocess.check_output(['go', *args], text=True).strip()
+          with open('NOTICES.txt', 'w', encoding='utf-8') as out:
+              print('Go', go('version'), file=out)
+              print((Path(go('env', 'GOROOT')) / 'LICENSE').read_text(), file=out)
+              for name in ['golang.org/x/crypto', 'golang.org/x/net', 'golang.org/x/sys',
+                           'golang.zx2c4.com/wireguard', 'golang.zx2c4.com/wintun']:
+                  folder = go('list', '-mod=readonly', '-m', '-f', '{{.Dir}}', name)
+                  if not folder:
+                      continue
+                  print(name, go('list', '-mod=readonly', '-m', '-f', '{{.Version}}', name), file=out)
+                  if 'zx2c4' in name:
+                      print('Copyright (C) WireGuard LLC. All Rights Reserved.', file=out)
+                  print((Path(folder) / 'LICENSE').read_text(), file=out)
+          PY
+          sha256sum gateway.exe NOTICES.txt | tee SHA256SUMS
       - if: runner.os == 'Windows'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
@@ -42,6 +62,7 @@ jobs:
           path: |
             scripts/phase9/userspace/usb/gateway.exe
             scripts/phase9/userspace/usb/SHA256SUMS
+            scripts/phase9/userspace/usb/NOTICES.txt
             scripts/phase9/userspace/usb/*.go
           if-no-files-found: error
           retention-days: 3

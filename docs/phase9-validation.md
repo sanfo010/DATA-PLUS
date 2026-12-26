@@ -111,3 +111,13 @@ publication. Les deux APK issus de builds debug distincts peuvent avoir des
 signatures différentes. Ne pas écraser une application contenant des clés.
 
 Depuis la branche de validation, un émulateur Android 14 vide installe cet APK sans remplacer une autre application. Le test impose deux démarrages à froid et vérifie à chaque fois que le bon paquet est au premier plan et que le titre « Configuration requise » est visible. La capture d’écran temporaire reste dans la machine de test et ne concerne aucun téléphone personnel.
+
+### Essai USB isolé du tunnel Android
+
+Le [workflow Android USB](../.github/workflows/phase9-usb.yml) construit une copie temporaire sous le nom DataPlus USB et l’identifiant `com.dataplus.dataplus_mobile.usblab`. Le démarrage sur émulateur s’arrête au premier écran, avant le consentement VPN. Le [workflow passerelle](../.github/workflows/phase9-usb-gateway.yml) teste séparément deux pairs WireGuard, les refus de paquets et le lancement du binaire Windows. Ces contrôles automatiques ne prouvent pas le fonctionnement du VPN d’un téléphone physique.
+
+Pour l’essai physique, vérifier l’accord du propriétaire et l’absence d’autre VPN actif. Utiliser un PC de confiance, le câble USB et le lanceur correspondant aux empreintes des deux binaires. Laisser le téléphone déverrouillé et l’application ouverte. Le propriétaire doit pouvoir refuser la demande VPN Android. Aucune configuration Supabase, aucun privilège administrateur et aucune route Internet ne sont nécessaires.
+
+Le lanceur crée une redirection ADB temporaire vers un serveur éphémère sur la boucle locale du PC. Le VPN concerne uniquement l’application de test et l’adresse `10.78.0.1/32`. Le serveur en mémoire répond au message de test, vérifie le handshake et les compteurs, puis retire le pair. Il doit observer au moins trois trames distinctes sans livraison après retrait. Le client vérifie l’absence de réponse et confirme l’arrêt du VPN et la suppression de la clé de test. En cas d’interruption, vérifier l’arrêt de DataPlus USB dans les réglages Android et débrancher le câble. Garder uniquement le rapport sans identifiant, jamais les clés ni les journaux Android bruts.
+
+Un succès physique de ce test démontre un échange et une coupure dans ce laboratoire. L’authentification, la révocation durable avec la base et la passerelle de l’application principale, les quotas et la validation de Staging restent des contrôles distincts.
