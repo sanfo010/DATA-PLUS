@@ -79,7 +79,7 @@ flutter test test\wireguard_key_generator_wsl_integration_test.dart `
   --plain-name 'WSL stdin diagnostic: Dart input reaches a Linux process and closes'
 ```
 
-**Known limitation:** in the current Windows environment, WSL commands start
+**Previous Windows 11 observation:** on the original local machine, WSL commands start
 from Dart but do not complete before the process deadline. The failure was
 reproduced with stdin pipes, file-based input/output, inherited stdio, and
 simple Linux commands (`cat` and `/bin/echo`); `Process.run` was also observed
@@ -89,3 +89,9 @@ establish its internal root cause. The opt-in tests are expected to report
 their actual result; do not treat a timeout as a pass. Linux CI is an
 independent WireGuard interoperability check, not a workaround or validation
 of this Windows/WSL limitation.
+
+The dedicated [Windows validation](../.github/workflows/phase9-wsl.yml) uses a
+fresh Windows Server runner with a real Ubuntu WSL2 kernel. It now passes
+arguments via `--exec` to avoid premature expansion by the login shell.
+See [the validation guide](../docs/phase9-validation.md) for the scope of the
+three Dart tests and the separate two-peer Node test.

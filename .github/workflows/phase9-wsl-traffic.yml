@@ -54,12 +54,15 @@ jobs:
           if ($LASTEXITCODE) { throw 'The separate data distribution is required' }
           wsl.exe -d Ubuntu-24.04 -u root --exec bash scripts/phase9/windows-stack.sh prepare
           if ($LASTEXITCODE) { throw 'Cannot prepare disposable database environment' }
+          Start-Process -NoNewWindow -FilePath wsl.exe -ArgumentList '-d Ubuntu-24.04 -u dp9 --exec sleep 1500'
           wsl.exe -d Ubuntu-24.04 -u dp9 --exec bash scripts/phase9/windows-stack.sh start
           if ($LASTEXITCODE) { throw 'Cannot start the isolated stack' }
           New-Item -ItemType File -Path "$env:RUNNER_TEMP/phase9-stack-ready"
       - name: Interrupt the Windows worker, restart only its Ubuntu gateway and recheck traffic
         timeout-minutes: 8
-        run: node --import tsx scripts/phase9/native.ts --hosted-wsl
+        run: |
+          Start-Process -NoNewWindow -FilePath wsl.exe -ArgumentList '-d Ubuntu -u root --exec sleep 600'
+          node --import tsx scripts/phase9/native.ts --hosted-wsl
       - name: Stop the disposable local services
         if: always()
         run: |

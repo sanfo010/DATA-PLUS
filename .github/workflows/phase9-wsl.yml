@@ -4,7 +4,7 @@ on:
     branches: [phase9/validation-lab]
     paths:
       - '.github/workflows/phase9-wsl.yml'
-      - 'scripts/phase9/windows-*'
+      - 'scripts/phase9/windows-wsl.mjs'
       - 'scripts/*device*.sh'
       - 'server/test/wsl-device-peers.integration.test.ts'
       - 'server/src/gateway-wsl-devices.ts'

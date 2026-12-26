@@ -7,14 +7,15 @@ umask 077
 grep -qi microsoft-standard-WSL2 /proc/sys/kernel/osrelease
 [[ $PWD == /mnt/?/a/DATA-PLUS/DATA-PLUS ]]
 export DO_NOT_TRACK=1 SUPABASE_EXPERIMENTAL_STACK_ENABLED=1
-export PATH="$HOME/cli/node_modules/.bin:$HOME/node/node_modules/node-linux-x64/bin:/usr/bin:/bin"
+export PATH="$HOME/cli/node_modules/.bin:$HOME/node/node_modules/node-linux-x64/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 case "${1:-}" in
   prepare)
     [[ $UID == 0 && ! -e /home/dp9 ]]
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
     apt-get install -y --no-install-recommends ca-certificates npm > /root/phase9-apt.log
-    useradd --create-home --shell /bin/bash dp9
+    /usr/sbin/useradd --create-home --shell /bin/bash dp9
+    echo 'Non-root database user created.'
     ;;
   start)
     [[ $(id -un) == dp9 && ! -e "$HOME/stack" ]]

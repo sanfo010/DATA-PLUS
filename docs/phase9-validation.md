@@ -7,11 +7,13 @@ La phase reste ouverte jusqu’à l’obtention des preuves obligatoires. Une é
 Le fichier [phase9-validation.yml](../.github/workflows/phase9-validation.yml) utilise deux machines virtuelles GitHub standard `ubuntu-24.04`. Aucun secret Supabase distant, serveur externe ou déploiement n’est requis. Les clés de test sont éphémères. Ne pas publier le journal brut de démarrage Supabase.
 
 1. Après approbation du commit et du push, vérifier la révision à tester et le quota gratuit. Dans un dépôt privé, fixer un budget qui bloque les dépenses au-delà du quota inclus. Les autres workflows du dépôt ont leurs propres déclencheurs.
-2. Dans un dépôt public, une demande de fusion ou un push sur `phase9/durable-revocation` ou `main` touchant les chemins surveillés lance la suite. Le déclenchement sur la branche dédiée permet une première validation avant toute fusion. Dans un dépôt privé, les exécutions automatiques de cette suite nécessitent la variable de dépôt `DATAPLUS_PHASE9_AUTO=true`. Pour la première demande de fusion privée, activer cette variable avant son ouverture uniquement si les dépenses sont bloquées.
+2. Dans un dépôt public, une demande de fusion ou un push sur `phase9/durable-revocation`, `phase9/validation-lab` ou `main` touchant les chemins surveillés lance la suite. Le déclenchement sur la branche dédiée permet une première validation avant toute fusion. Dans un dépôt privé, les exécutions automatiques de cette suite nécessitent la variable de dépôt `DATAPLUS_PHASE9_AUTO=true`. Pour la première demande de fusion privée, activer cette variable avant son ouverture uniquement si les dépenses sont bloquées.
 3. Lorsque le fichier existe sur la branche par défaut, une exécution manuelle est disponible via **Actions → Phase 9 - durable WireGuard revocation → Run workflow**. Sélectionner la branche voulue. Ce déclenchement manuel lance les deux jobs même sans la variable.
 4. Relever le SHA testé, le lien d’exécution, les résultats de chaque étape et les tests ignorés. Les deux jobs doivent avoir réellement tourné. Aucun job ne valide automatiquement la phase.
 
-Le premier job vérifie la compilation et le backend. Il démarre ensuite une instance Supabase isolée dans un répertoire neuf, compare ses neuf versions appliquées avec le dépôt et exécute les assertions SQL protégées. Les tests d’intégration utilisent l’authentification, PostgreSQL et PostgREST locaux, puis le test natif vérifie le trafic. Le second job analyse Flutter et teste notamment la compatibilité des clés avec `wg pubkey`.
+Le premier job vérifie la compilation, les compteurs web et le backend. Une première instance vide exécute [la répétition SQL](../scripts/phase9/rehearse-upgrade.sql) dans une transaction. Le test installe M1 à M6, insère des données fictives dans les neuf tables et mémorise chaque valeur. Il applique les quatre fichiers suivants, vérifie les données, les droits et l’absence d’identité de passerelle inventée pour l’ancien pair. Il revient au point de sauvegarde M6, refait les contrôles puis annule la transaction complète. Cette répétition ne restaure aucune sauvegarde distante.
+
+Le job arrête cette première instance. Il démarre ensuite une instance Supabase isolée dans un répertoire neuf, compare ses dix versions appliquées avec le dépôt et exécute les assertions SQL protégées. Les tests d’intégration utilisent l’authentification, PostgreSQL et PostgREST locaux, puis le test natif vérifie le trafic. Le second job analyse Flutter et teste notamment la compatibilité des clés avec `wg pubkey`.
 
 ## Test natif avec deux appareils
 
@@ -47,6 +49,15 @@ bash scripts/phase9/native.sh
 ```
 
 Sur une machine sans capacités réseau administratives, utiliser **séparément** `bash scripts/phase9/userspace.sh` à la dernière étape pour produire une preuve en espace utilisateur. Il faut Go 1.23.1 ou plus récent, GCC, Make, les en-têtes Linux, curl, xz et les utilitaires GNU. Le script vérifie la somme SHA-256 de l’archive source de `wg`. La variable facultative `WG_TOOLS_ARCHIVE` accepte une copie locale de cette archive. Trois instances de `wireguard-go` échangent de vrais paquets chiffrés en mémoire, sans interface noyau ni écoute UDP. Les métadonnées de la commande `ip` sont simulées. Ce résultat est indépendant du passage natif obligatoire.
+
+## Windows et WSL2 sur les machines GitHub temporaires
+
+La branche `phase9/validation-lab` porte deux essais distincts sur `windows-2025`. Les deux exigent un véritable noyau WSL2 et la création d’une interface WireGuard. L’absence de virtualisation fait échouer le test.
+
+- [Compatibilité Windows](../.github/workflows/phase9-wsl.yml) lance le client Dart, vérifie les entrées et les fichiers protégés, puis lance le test des deux pairs avec le vrai adaptateur Windows. Le lanceur vérifie les totaux de trois tests Flutter et un test Node. Les appels passent les arguments à WSL avec `--exec` pour que le shell de connexion ne développe pas les paramètres destinés au script Bash.
+- [Trafic Windows](../.github/workflows/phase9-wsl-traffic.yml) utilise deux distributions jetables sur le même hôte. Une contient uniquement Supabase local, l’autre héberge la passerelle et les deux clients virtuels dans trois espaces réseau sans route par défaut. Le pilote Node Windows contrôle les scripts par `wsl.exe`. Il interrompt un processus pendant la révocation, vérifie les effets SQL et réseau avant et après expiration du bail et redémarre la distribution de la passerelle. Il exige la même identité serveur, une nouvelle négociation de B et le refus de A malgré la perte du marqueur local. Le contrôle des paquets s’effectue dans WSL. Le passage d’un téléphone sur le Wi-Fi du PC et le redémarrage d’un serveur HTTP Windows restent des vérifications distinctes.
+
+Les scripts de démarrage et de redémarrage des distributions sont réservés à la machine GitHub jetable. Ne pas les utiliser sur un PC personnel.
 
 ## Vérifications réservées à Windows et WSL
 
@@ -98,3 +109,5 @@ Le premier écran doit indiquer que la configuration manque. Cette compilation n
 valide ni le consentement VPN Android, ni un tunnel physique, ni une signature de
 publication. Les deux APK issus de builds debug distincts peuvent avoir des
 signatures différentes. Ne pas écraser une application contenant des clés.
+
+Depuis la branche de validation, un émulateur Android 14 vide installe cet APK sans remplacer une autre application. Le test impose deux démarrages à froid et vérifie à chaque fois que le bon paquet est au premier plan et que le titre « Configuration requise » est visible. La capture d’écran temporaire reste dans la machine de test et ne concerne aucun téléphone personnel.
