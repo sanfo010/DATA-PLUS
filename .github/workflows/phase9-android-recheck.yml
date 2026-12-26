@@ -1,0 +1,25 @@
+name: Phase 9 - recheck offline APK on Android 14
+on:
+  push:
+    branches: [phase9/validation-lab]
+    paths: ['.github/workflows/phase9-android-recheck.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  same-apk:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Verify the exact offline package from the initial emulator run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          out=mobile/build/app/outputs/flutter-apk
+          gh run download 51880374168 --name dataplus-phase9-offline-debug --dir "$out"
+          echo "c5cf3cdf8d59fdea4d3ca695103780dd771242fc5a0ddd73118b2ee2b05610f4  $out/app-debug.apk" | sha256sum --check
+      - run: bash scripts/phase9/android-emulator.sh
