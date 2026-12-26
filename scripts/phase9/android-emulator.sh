@@ -7,7 +7,7 @@ apk="$PWD/mobile/build/app/outputs/flutter-apk/app-debug.apk"
 export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
 export ANDROID_AVD_HOME
 ANDROID_AVD_HOME=$(mktemp -d "$RUNNER_TEMP/phase9-avd-XXXXXXXX")
-target='system-images;android-34;google_apis;x86_64'
+target='system-images;android-34;default;x86_64'
 package=com.dataplus.dataplus_mobile.phase9
 serial=emulator-5580
 adb start-server
@@ -31,7 +31,18 @@ done
 [[ $(device shell getprop sys.boot_completed | tr -d '\r') == 1 ]]
 [[ $(device shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]]
 [[ $(device shell getprop ro.build.version.sdk | tr -d '\r') == 34 ]]
+# Use the AOSP image and wait for a responsive launcher before testing Flutter.
+# sys.boot_completed can precede the final home-screen and window transitions.
+device shell wm dismiss-keyguard
+device shell wm size 720x1280
+device shell wm density 320
+for animation in window_animation_scale transition_animation_scale animator_duration_scale; do
+  device shell settings put global "$animation" 0
+done
+sleep 12
+device shell am start -W -a android.intent.action.MAIN -c android.intent.category.HOME | grep -F 'Status: ok'
 device shell input keyevent 82
+sleep 4
 timeout 100 adb -s "$serial" install -R -t --user 0 "$apk"
 for attempt in 1 2; do
   device shell am force-stop "$package"
@@ -39,7 +50,7 @@ for attempt in 1 2; do
   ready=0
   # The Flutter view may expose no semantics during a one-shot UIAutomator
   # connection. Verify the foreground activity and the actual rendered text.
-  for i in {1..10}; do
+  for i in {1..15}; do
     sleep 3
     focus=$(device shell dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' || true)
     device exec-out screencap -p >"$RUNNER_TEMP/phase9.png"
