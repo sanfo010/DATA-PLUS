@@ -5,6 +5,8 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:dataplus_mobile/security/wireguard_key_generator.dart';
 
+// With '--', the WSL login shell can expand Bash positional parameters
+// before the inner command sees its protected file paths. Pass argv directly.
 const _defaultTimeoutMs = 12000;
 const _maximumTimeoutMs = 20000;
 const _cleanupTimeout = Duration(seconds: 3);
@@ -40,7 +42,7 @@ void main() {
       final result = await _runWithDeadline(
         'stdin-diagnostic',
         'wsl.exe',
-        const ['--distribution', 'Ubuntu', '--', 'cat'],
+        const ['--distribution', 'Ubuntu', '--exec', 'cat'],
         _configuredTimeoutMs(),
         stdinText: _stdinProbe,
       );
@@ -155,7 +157,7 @@ Future<void> _verifyPublicKey(
         'Ubuntu',
         '--user',
         'root',
-        '--',
+        '--exec',
         'bash',
         '-c',
         'wg pubkey < "\$1"',
@@ -289,7 +291,7 @@ Future<void> _verifyPublicKeyWithFiles(
       [
         '--distribution',
         'Ubuntu',
-        '--',
+        '--exec',
         'bash',
         '-c',
         'umask 077; timeout --signal=TERM --kill-after=1s '

@@ -13,10 +13,15 @@ if (process.platform !== 'win32' || process.argv.length !== 3 || process.argv[2]
 if (Number(process.versions.node.split('.')[0]) !== 24 || !existsSync(resolve(root, 'node_modules/tsx'))) {
   throw new Error('Installer Node 24 et lancer npm ci dans une copie dédiée.')
 }
-function run(command, args, cwd = root, env = {}) {
-  execFileSync(command, args, {
-    cwd, env: { ...process.env, ...env }, stdio: 'inherit', windowsHide: true, timeout: 300_000,
+function run(command, args, cwd = root, env = {}, required = []) {
+  const output = execFileSync(command, args, {
+    cwd, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'inherit'],
+    encoding: 'utf8', windowsHide: true, timeout: 300_000,
   })
+  process.stdout.write(output)
+  for (const pattern of required) {
+    if (!pattern.test(output)) throw new Error('Unexpected test count or skipped test: ' + pattern)
+  }
 }
 const ubuntu = ['--distribution', 'Ubuntu', '--user', 'root', '--exec']
 run('wsl.exe', [...ubuntu, 'bash', '-ec', [
@@ -37,7 +42,8 @@ mobile, {
   DATAPLUS_RUN_WSL_WIREGUARD_TEST: '1',
   DATAPLUS_RUN_WSL_STDIN_DIAGNOSTIC: '1',
   DATAPLUS_RUN_WSL_FILE_TEST: '1',
-})
-run(process.execPath, ['--import', 'tsx', '--test', 'server/test/wsl-device-peers.integration.test.ts'],
-  root, { DATAPLUS_WG_DEVICE_INTEGRATION_TEST: '1' })
-console.log('Vérifier 3 tests Flutter et 1 test Node réussis, aucun ignoré. Le cycle Windows complet reste séparé.')
+}, [/\+3: All tests passed!/])
+run(process.execPath, ['--import', 'tsx', '--test', '--test-reporter=tap', 'server/test/wsl-device-peers.integration.test.ts'],
+  root, { DATAPLUS_WG_DEVICE_INTEGRATION_TEST: '1' },
+  [/^# tests 1\s*$/m, /^# pass 1\s*$/m, /^# skipped 0\s*$/m])
+console.log('PASS 3 tests Flutter et 1 test Node réussis, aucun ignoré. Le cycle Windows complet reste séparé.')

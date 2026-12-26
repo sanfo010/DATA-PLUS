@@ -51,7 +51,7 @@ test('WSL enrolls distinct native device peers and revokes only the selected pee
     for (const id of [one, two]) {
       const peerDirectory = `/root/dataplus-lab/devices/peers/${id}`
       const directoryMode = await execFileAsync('wsl.exe', [
-        '--distribution', 'Ubuntu', '--user', 'root', '--', 'stat', '-c', '%a', peerDirectory,
+        '--distribution', 'Ubuntu', '--user', 'root', '--exec', 'stat', '-c', '%a', peerDirectory,
       ], { windowsHide: true })
       assert.equal(directoryMode.stdout.trim(), '700')
       await execFileAsync('wsl.exe', [
@@ -66,7 +66,7 @@ test('WSL enrolls distinct native device peers and revokes only the selected pee
     assert.equal((await gateway.getDeviceStatus(one))?.status, 'revoked')
     assert.equal((await gateway.getDeviceStatus(two))?.status, 'active')
     await execFileAsync('wsl.exe', [
-      '--distribution', 'Ubuntu', '--user', 'root', '--', 'bash', `${scriptDir}/stop-wg-device-gateway.sh`,
+      '--distribution', 'Ubuntu', '--user', 'root', '--exec', 'bash', `${scriptDir}/stop-wg-device-gateway.sh`,
     ], { windowsHide: true })
     await gateway.exclusive(async locked => {
       await locked.resume()
@@ -76,12 +76,12 @@ test('WSL enrolls distinct native device peers and revokes only the selected pee
     if (initialized) {
       for (const id of [one, two]) {
         await execFileAsync('wsl.exe', [
-          '--distribution', 'Ubuntu', '--user', 'root', '--', 'bash',
+          '--distribution', 'Ubuntu', '--user', 'root', '--exec', 'bash',
           `${scriptDir}/cleanup-wg-device-test-peer.sh`, id,
         ], { windowsHide: true })
       }
       const { stdout } = await execFileAsync('wsl.exe', [
-        '--distribution', 'Ubuntu', '--user', 'root', '--', 'bash', `${scriptDir}/stop-wg-device-gateway.sh`,
+        '--distribution', 'Ubuntu', '--user', 'root', '--exec', 'bash', `${scriptDir}/stop-wg-device-gateway.sh`,
       ], { windowsHide: true })
       assert.equal(stdout.trim(), 'DATAPLUS_WG_DEVICE_GATEWAY_STOPPED')
     }

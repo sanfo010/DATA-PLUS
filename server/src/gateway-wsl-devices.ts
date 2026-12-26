@@ -189,7 +189,7 @@ export class LocalWslDeviceGateway implements DeviceWireGuardGateway {
     try {
       const { stdout } = await execFileAsync(
         'wsl.exe',
-        ['--distribution', 'Ubuntu', '--user', 'root', '--', 'bash', scriptPath, deviceId],
+        ['--distribution', 'Ubuntu', '--user', 'root', '--exec', 'bash', scriptPath, deviceId],
         { windowsHide: true, timeout: 30_000, maxBuffer: 64 * 1024 },
       )
       return stdout.trim()
