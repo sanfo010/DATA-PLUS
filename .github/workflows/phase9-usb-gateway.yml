@@ -5,6 +5,7 @@ on:
     paths:
       - 'labs/usb/*.go'
       - 'labs/usb/check-gateway.cjs'
+      - 'labs/usb/desktop*.cjs'
       - '.github/workflows/phase9-usb-gateway.yml'
       - 'scripts/phase9/userspace/go.*'
 permissions:
@@ -36,6 +37,7 @@ jobs:
           go test -mod=readonly -timeout 40s -v .
           go build -mod=readonly -trimpath -ldflags "-s -w" -o gateway.exe .
           node "$GITHUB_WORKSPACE/labs/usb/check-gateway.cjs"
+          node "$GITHUB_WORKSPACE/labs/usb/desktop.test.cjs" --gateway
           python - <<'PY'
           from pathlib import Path
           import subprocess
