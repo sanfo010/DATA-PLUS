@@ -1,0 +1,246 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:wireguard_flutter/wireguard_flutter.dart';
+import 'device_peers/device_peer_client.dart' show newIdempotencyKey;
+import 'security/wireguard_identity_store.dart';
+import 'security/wireguard_key_generator.dart';
+
+const bridge = MethodChannel('dataplus/usb');
+const labPackage = 'com.dataplus.dataplus_mobile.usblab';
+const host = '10.78.0.1';
+
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(MaterialApp(
+    debugShowCheckedModeBanner: false,
+    theme: ThemeData(colorSchemeSeed: const Color(0xff135f73)),
+    home: const UsbTest(),
+  ));
+}
+
+class UsbTest extends StatefulWidget {
+  const UsbTest({super.key});
+  @override
+  State<UsbTest> createState() => _UsbTestState();
+}
+
+class _UsbTestState extends State<UsbTest> {
+  String heading = 'Test USB';
+  String info = 'Branche le câble et lance le test depuis le PC. '
+      'Seule cette application utilisera le VPN de test vers 10.78.0.1. '
+      'Aucun accès Internet par le tunnel. Utilise ce téléphone avec l’accord de son propriétaire.';
+  bool busy = false;
+  bool finished = false;
+  bool passed = false;
+  void show(String title, String text) {
+    if (mounted) setState(() {heading = title; info = text;});
+  }
+
+  Future<void> run() async {
+    if (busy || finished) return;
+    setState(() {busy = true;});
+    final wg = WireGuardFlutter.instance;
+    final store = WireGuardIdentityStore();
+    const user = 'usb-only';
+    const device = 'local-probe';
+    Socket? control;
+    RawDatagramSocket? relay;
+    RawDatagramSocket? probe;
+    var stage = 'liaison USB';
+    var requested = false;
+    var stopped = true;
+    var removed = true;
+    var stats = '';
+    try {
+      final nonce = await bridge.invokeMethod<String>('nonce');
+      if (nonce == null || !RegExp(r'^[a-f0-9]{32}$').hasMatch(nonce)) {
+        throw StateError('Start from PC');
+      }
+      if (await bridge.invokeMethod<bool>('active') != false) {
+        stage = 'un autre VPN est actif';
+        throw StateError('VPN busy');
+      }
+      stage = 'identité locale';
+      final pair = await WireGuardKeyGenerator().generate();
+      await store.save(user, device, StoredWireGuardIdentity(
+          publicKey: pair.publicKey, privateKey: pair.privateKey));
+      final saved = await store.read(user, device);
+      if (saved == null || saved.publicKey != pair.publicKey || saved.privateKey != pair.privateKey) {
+        throw StateError('Local key mismatch');
+      }
+
+      stage = 'passerelle USB';
+      show('Connexion USB', 'Vérification du lien avec le PC…');
+      final tcp = await Socket.connect(InternetAddress.loopbackIPv4, 38719, timeout: const Duration(seconds: 5));
+      control = tcp;
+      tcp.setOption(SocketOption.tcpNoDelay, true);
+      final udp = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+      relay = udp;
+      final server = Completer<String>();
+      final cut = Completer<String>();
+      final result = Completer<String>();
+      int? source;
+      var closed = false;
+      void end() {
+        closed = true;
+        if (!server.isCompleted) server.complete('');
+        if (!cut.isCompleted) cut.complete('');
+        if (!result.isCompleted) result.complete('');
+      }
+      tcp.cast<List<int>>().transform(utf8.decoder).transform(const LineSplitter()).listen((line) {
+        if (line.length > 4096) {end(); return;}
+        if (line.startsWith('KEY ') && !server.isCompleted) {
+          server.complete(line.substring(4));
+        } else if (line.startsWith('D ') && source != null && !closed) {
+          try {udp.send(base64Decode(line.substring(2)), InternetAddress.loopbackIPv4, source!);}
+          catch (_) {end();}
+        } else if (line.startsWith('CUT ') && !cut.isCompleted) {
+          cut.complete(line.substring(4));
+        } else if (line == 'PASS' && !result.isCompleted) {
+          result.complete(line);
+        }
+      }, onError: (_) => end(), onDone: end);
+      udp.listen((event) {
+        if (event != RawSocketEvent.read || closed) return;
+        final d = udp.receive();
+        if (d == null || !d.address.isLoopback || d.data.length > 2048) return;
+        source ??= d.port;
+        if (d.port == source) tcp.writeln('D ${base64Encode(d.data)}');
+      }, onError: (_) => end());
+      tcp.writeln('HELLO $nonce ${saved.publicKey}');
+      final pub = await server.future.timeout(const Duration(seconds: 5));
+      if (!RegExp(r'^[A-Za-z0-9+/]{43}=$').hasMatch(pub) || base64Encode(base64Decode(pub)) != pub) {
+        throw StateError('Gateway unavailable');
+      }
+
+      stage = 'autorisation VPN';
+      show('Autorisation VPN', 'Confirme la demande Android pour ce test uniquement. Tu peux aussi la refuser.');
+      if (await bridge.invokeMethod<bool>('prepare').timeout(const Duration(seconds: 60)) != true || closed) {
+        throw StateError('Permission denied');
+      }
+      stage = 'ouverture WireGuard';
+      await wg.initialize(interfaceName: 'DataPlusUSB').timeout(const Duration(seconds: 10));
+      requested = true;
+      await wg.startVpn(serverAddress: '127.0.0.1:${udp.port}', providerBundleIdentifier: '',
+          wgQuickConfig: '''[Interface]
+PrivateKey = ${saved.privateKey}
+Address = 10.78.0.10/32
+IncludedApplications = $labPackage
+
+[Peer]
+PublicKey = $pub
+Endpoint = 127.0.0.1:${udp.port}
+AllowedIPs = 10.78.0.1/32
+PersistentKeepalive = 0
+''').timeout(const Duration(seconds: 12));
+
+      stage = 'interface Android';
+      for (var i = 0; i < 30; i++) {
+        if (await bridge.invokeMethod<bool>('active') == true) break;
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+      }
+      if (await bridge.invokeMethod<bool>('active') != true) throw StateError('No device VPN');
+      stage = 'échange chiffré';
+      show('Tunnel en test', 'Le PC doit répondre à un message unique puis retirer ce téléphone de la passerelle.');
+      final socket = await RawDatagramSocket.bind('10.78.0.10', 0);
+      probe = socket;
+      final before = 'DP9-${newIdempotencyKey()}';
+      final after = 'DP9-${newIdempotencyKey()}';
+      var received = false;
+      var leaked = false;
+      socket.listen((event) {
+        if (event != RawSocketEvent.read) return;
+        final d = socket.receive();
+        if (d == null || d.address.address != host || d.port != 37900) return;
+        final text = utf8.decode(d.data, allowMalformed: true);
+        if (text == before) received = true;
+        if (text == after) leaked = true;
+      }, onError: (_) => end());
+      void send(String data) {
+        if (closed || socket.send(utf8.encode(data), InternetAddress(host), 37900) != data.length) {
+          throw StateError('No transport');
+        }
+      }
+      for (var n = 0; n < 16 && !received; n++) {
+        send(before);
+        await Future<void>.delayed(const Duration(milliseconds: 550));
+      }
+      if (!received) throw StateError('Missing encrypted response');
+      stage = 'coupure du pair';
+      tcp.writeln('REMOVE $before');
+      final counters = await cut.future.timeout(const Duration(seconds: 6));
+      if (!RegExp(r'^[1-9][0-9]* [1-9][0-9]*$').hasMatch(counters)) throw StateError('Missing counters');
+      for (var n = 0; n < 4; n++) {
+        send(after);
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+      }
+      if (leaked) throw StateError('Unexpected reply');
+      tcp.writeln('CHECK');
+      if (await result.future.timeout(const Duration(seconds: 5)) != 'PASS' || leaked) {
+        throw StateError('Cutoff not confirmed');
+      }
+      final parts = counters.split(' ');
+      stats = 'Passerelle · ${parts[0]} octets reçus et ${parts[1]} envoyés. '
+          'Réponse vérifiée avant la coupure, aucune après.';
+    } catch (_) {
+      // Never print raw VPN errors, configuration, keys or the USB ticket.
+    } finally {
+      probe?.close();
+      relay?.close();
+      if (requested) {
+        try {
+          await wg.stopVpn().timeout(const Duration(seconds: 8));
+          for (var n = 0; n < 15 && await bridge.invokeMethod<bool>('active') == true; n++) {
+            await Future<void>.delayed(const Duration(milliseconds: 250));
+          }
+          stopped = await bridge.invokeMethod<bool>('active') == false;
+        } catch (_) {stopped = false;}
+      }
+      try {
+        await store.delete(user, device);
+        removed = await store.read(user, device) == null;
+      } catch (_) {removed = false;}
+      passed = stats.isNotEmpty && stopped && removed;
+      try {
+        control?.writeln(passed ? 'CLOSED' : 'ERROR');
+        await control?.flush().timeout(const Duration(seconds: 2));
+      } catch (_) {}
+      control?.destroy();
+      finished = true;
+      busy = false;
+      if (!stopped) {
+        show('Arrêt à vérifier', 'Ouvre les réglages VPN Android et déconnecte uniquement DataPlus USB si nécessaire.');
+      } else if (!removed) {
+        show('Nettoyage incomplet', 'La suppression de la clé de test locale reste à vérifier.');
+      } else if (passed) {
+        show('Test réussi', '$stats VPN arrêté et clé de test supprimée.');
+      } else {
+        show('Test interrompu', 'Étape en cause – $stage. Reprends le test depuis le PC.');
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    backgroundColor: const Color(0xfff1f7f7),
+    body: SafeArea(child: Center(child: SingleChildScrollView(padding: const EdgeInsets.all(28),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        const Text('DataPlus   /   Phase 9', style: TextStyle(color: Color(0xff135f73),fontWeight: FontWeight.bold)),
+        const SizedBox(height: 30),
+        Icon(busy ? Icons.sync : (passed ? Icons.check_circle_outline : Icons.usb_rounded),
+          size: 48, color: const Color(0xff135f73)),
+        const SizedBox(height: 18),
+        Text(heading, style: const TextStyle(fontSize: 30,fontWeight: FontWeight.bold)),
+        const SizedBox(height: 16),
+        Text(info, style: const TextStyle(fontSize: 17,height: 1.45)),
+        const SizedBox(height: 28),
+        if (busy) const LinearProgressIndicator(),
+        if (!busy && !finished) FilledButton(onPressed: run, child: const Text('Tester le VPN par USB')),
+      ]),
+    ))),
+  );
+}

@@ -1,0 +1,69 @@
+name: Phase 9 - Android USB lab
+
+on:
+  push:
+    branches: [phase9/validation-lab]
+    paths:
+      - ".github/workflows/phase9-usb.yml"
+      - "labs/usb/usb_lab.dart"
+      - "labs/usb/MainActivity.kt"
+      - "labs/usb/screen.sh"
+      - "labs/usb/prepare.py"
+      - "mobile/android/**"
+      - "mobile/lib/**"
+      - "mobile/pubspec.*"
+
+permissions:
+  contents: read
+
+jobs:
+  usb-apk:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          flutter-version: "3.44.4"
+          channel: stable
+          cache: false
+      - name: Build a separate local-only test app with no remote credentials
+        run: |
+          python3 labs/usb/prepare.py "$RUNNER_TEMP/usb-build"
+          cd "$RUNNER_TEMP/usb-build"
+          flutter pub get --enforce-lockfile
+          dart format lib/usb_lab.dart
+          flutter analyze --no-pub --no-fatal-infos lib/usb_lab.dart
+          flutter build apk --release --no-pub --target lib/usb_lab.dart
+      - name: Verify the isolated application ID, debug signature and VPN service
+        run: |
+          set -euo pipefail
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          cd "$RUNNER_TEMP/usb-build/build/app/outputs/flutter-apk"
+          "$tools/apksigner" verify app-release.apk
+          "$tools/aapt" dump badging app-release.apk > "$RUNNER_TEMP/badging"
+          grep -F "package: name='com.dataplus.dataplus_mobile.usblab'" "$RUNNER_TEMP/badging"
+          "$tools/aapt" dump xmltree app-release.apk AndroidManifest.xml > "$RUNNER_TEMP/manifest"
+          grep -F 'android.permission.BIND_VPN_SERVICE' "$RUNNER_TEMP/manifest"
+          grep -F 'android.permission.INTERNET' "$RUNNER_TEMP/manifest"
+          sha256sum app-release.apk | tee SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: dataplus-phase9-usb
+          path: |
+            ${{ runner.temp }}/usb-build/build/app/outputs/flutter-apk/app-release.apk
+            ${{ runner.temp }}/usb-build/build/app/outputs/flutter-apk/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Install and cold-start twice on a disposable Android 14 emulator
+        timeout-minutes: 12
+        working-directory: .
+        run: bash labs/usb/screen.sh
