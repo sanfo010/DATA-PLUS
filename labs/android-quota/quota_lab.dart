@@ -30,7 +30,7 @@ class UsbTest extends StatefulWidget {
 }
 
 class _UsbTestState extends State<UsbTest> {
-  String heading = 'Test de 1 Mo';
+  String heading = 'Test de 1 Mo · v2';
   String info = 'Avec le câble USB et le PC, reçois 1 Mo de données fictives dans WireGuard. '
       'Seule cette application utilisera le VPN de test vers 10.78.0.1. '
       'Aucun accès Internet par le tunnel. Utilise ce téléphone avec l’accord de son propriétaire.';
@@ -58,6 +58,8 @@ class _UsbTestState extends State<UsbTest> {
     var stopped = true;
     var removed = true;
     var stats = '';
+    var verifiedBlocks=0;
+    var failure='PREPARATION';
     try {
       final nonce = await bridge.invokeMethod<String>('nonce');
       if (nonce == null || !RegExp(r'^[a-f0-9]{32}$').hasMatch(nonce)) {
@@ -151,6 +153,8 @@ PersistentKeepalive = 0
       }
       if (await bridge.invokeMethod<bool>('active') != true) throw StateError('No device VPN');
       stage = 'transfert WireGuard';
+      failure='SOCKET';
+      await Future<void>.delayed(const Duration(milliseconds: 500));
       show('Quota de 1 Mo', 'Réception de 1 000 blocs dans le tunnel…');
       final socket = await RawDatagramSocket.bind('10.78.0.10', 0);
       probe = socket;
@@ -158,34 +162,55 @@ PersistentKeepalive = 0
       final received = Completer<void>();
       final session = newIdempotencyKey();
       bool unexpected = false;
-      void send(int index) {
-        final payload = utf8.encode('GET $session $index');
-        if (closed || socket.send(payload, InternetAddress(host), 37900) != payload.length) {
-          throw StateError('No transport');
-        }
+      bool send(int index) {
+        final payload = utf8.encode('WINDOW $session $index');
+        if (closed) throw StateError('No transport');
+        return socket.send(payload, InternetAddress(host), 37900) == payload.length;
+      }
+      void fail(String reason) {
+        unexpected=true;
+        failure=reason;
+        if(!received.isCompleted) received.complete();
+      }
+      var retries=0;
+      void ask() {
+        failure=batch.count==0?'DEBUT':'TRANSFERT';
+        if(!send(batch.start)) failure='ENVOI';
       }
       socket.listen((event) {
-        if (event != RawSocketEvent.read || closed) return;
-        final d = socket.receive();
-        if (d == null || d.address.address != host || d.port != 37900) return;
+        if (event != RawSocketEvent.read || closed || unexpected) return;
         try {
-          batch.accept(d.data);
+          final d=socket.receive();
+          if(d==null || d.address.address!=host || d.port!=37900) return;
+          final previous=batch.start;
+          if(!batch.accept(d.data)) return;
+          retries=0;
+          verifiedBlocks=batch.count;
           if (batch.complete) {
             received.complete();
           } else {
-            if(batch.next % 100 == 0) {
-              show('Quota de 1 Mo', '${batch.next} blocs reçus sur 1 000.');
+            if(batch.count==1 || batch.count%25==0) {
+              show('Quota de 1 Mo', '${batch.count} blocs reçus sur 1 000.');
             }
-            send(batch.next);
+            if(previous!=batch.start) ask();
           }
-        } catch (_) {
-          unexpected = true;
-          if (!received.isCompleted) received.complete();
-        }
-      }, onError: (_) {end(); if(!received.isCompleted)received.complete();});
-      send(0);
-      await received.future.timeout(const Duration(seconds: 145));
+        } catch (_) {fail('BLOC');}
+      }, onError: (_) => fail('SOCKET'));
+      ask();
+      var last=0;
+      final timer=Timer.periodic(const Duration(milliseconds: 900), (_) {
+        if (received.isCompleted) return;
+        if (closed) {fail('LIAISON');return;}
+        if (batch.count!=last) {last=batch.count;return;}
+        if (++retries>12) {fail('ATTENTE');return;}
+        show('Reprise du transfert', '${batch.count} blocs reçus sur 1 000. Essai $retries sur 12.');
+        try {ask();} catch (_) {fail('ENVOI');}
+      });
+      try {
+        await received.future.timeout(const Duration(seconds: 145),onTimeout:()=>fail('DELAI'));
+      } finally {timer.cancel();}
       if (!batch.complete || unexpected || closed) throw StateError('Transfer incomplete');
+      failure='RECU';
       stage='confirmation de réception';
       show('1 Mo reçu', 'Vérification du contenu et de la coupure…');
       final digest=await batch.receipt();
@@ -193,8 +218,9 @@ PersistentKeepalive = 0
       final counters = await cut.future.timeout(const Duration(seconds: 8));
       if (!RegExp(r'^[1-9][0-9]* [1-9][0-9]*$').hasMatch(counters)) throw StateError('Missing counters');
       stage='contrôle de la coupure';
+      failure='COUPURE';
       for (var n = 0; n < 4; n++) {
-        send(1000+n);
+        if(!send(1000+n)) throw StateError('Check not sent');
         await Future<void>.delayed(const Duration(milliseconds: 500));
       }
       if (unexpected) throw StateError('Unexpected reply');
@@ -225,7 +251,8 @@ PersistentKeepalive = 0
       }
       passed = stats.isNotEmpty && stopped && removed;
       try {
-        control?.writeln(passed ? 'CLOSED' : 'ERROR');
+        if(!stopped || !removed) failure='NETTOYAGE';
+        control?.writeln(passed ? 'CLOSED' : 'ERROR $failure $verifiedBlocks');
         await control?.flush().timeout(const Duration(seconds: 2));
       } catch (_) {}
       control?.destroy();
@@ -240,7 +267,7 @@ PersistentKeepalive = 0
       } else if (passed) {
         show('Test réussi', '$stats VPN arrêté et clé de test supprimée.');
       } else {
-        show('Test interrompu', 'Étape en cause – $stage. Reprends le test depuis le PC.');
+        show('Test interrompu', 'Étape en cause – $stage. $verifiedBlocks blocs sur 1 000. Code $failure. VPN arrêté et clé supprimée.');
       }
     }
   }
