@@ -6,7 +6,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { limits, packetRules, readCounters as readIpCounters } from './packet-limit.js'
 import { sql } from './postgres.js'
-import { measure, reserve, stopIfNeeded } from './traffic.js'
+import { measure, reserve, resumeMeasurement, stopIfNeeded } from './traffic.js'
 
 const root = process.argv[2]
 const match = /^\/tmp\/dataplus-(wg|go)\.([a-zA-Z0-9]{8})$/.exec(root)
@@ -20,6 +20,7 @@ const gateway = key('devices/server')
 const generation = randomUUID()
 const device = (name: 'a' | 'b', ip: string) => ({
   name,
+  slot: limited ? name : undefined,
   ip,
   gateway,
   key: key(name),
@@ -82,6 +83,14 @@ async function ping(d: Device, expected: 'blocked' | 'received', count = 2) {
   assert.ok(r.stdout.split('\n').some((line) => line.startsWith(`${count} packets transmitted, ${stats}`)))
 }
 
+const source = {
+  publicKey: () => show('public-key'),
+  allowedIps: () => show('allowed-ips'),
+  counters: () => invoke('g', 'nft', '-j', 'list', 'table', 'inet', 'dpquota'),
+}
+const balanceOf = (d: Device) => sql(
+  "select available, held, spent from meter.wallet where owner_id=:'u'", { u: d.owner },
+)
 function installPacketLimit() {
   assert.equal(invoke('g', 'ip', 'netns', 'identify'), 'dp9-' + tag + '-g')
   assert.equal(invoke('g', 'ip', 'route', 'show', 'default'), '')
@@ -101,12 +110,17 @@ async function checkPacketLimit() {
   // Two echo requests and two replies, each 20 IPv4 + 8 ICMP + 56 payload bytes.
   const initial = { rx: 168, tx: 168, blocked: 0, drops: 0 }
   assert.deepEqual(read(), { a: initial, b: initial })
+  for (const d of [a,b]) assert.equal(await measure(d, 1n, source)(), 'active')
+  assert.equal(await balanceOf(a), '999650|14|336')
   await ping(a, 'blocked', 20)
   await ping(b, 'received')
   assert.deepEqual(read(), {
     a: { ...initial, blocked: 1680, drops: 20 },
     b: { ...initial, rx: 336, tx: 336 },
   })
+  for (const d of [a,b]) assert.equal(await measure(d, 2n, source)(), 'active')
+  assert.equal(await balanceOf(a), '999650|14|336')
+  assert.equal(await balanceOf(b), '983616|15712|672')
   console.log('PASS IP limit A accepted 336 of 350 bytes, denied 20 packets (1680 bytes), B accepted 672')
 
   // Reconnect both tunnels without reloading rules or removing the authorized peers.
@@ -127,6 +141,33 @@ async function checkPacketLimit() {
     b: { ...initial, rx: 504, tx: 504 },
   })
   console.log('PASS after interface restart A still capped (22 drops), B still reachable (1008 bytes)')
+
+  // Freeze both paths in this namespace before reading their final accepted counters.
+  // The counters remain accessible until both removals are confirmed.
+  const freeze = root + '/freeze.nft'
+  writeFileSync(freeze, [
+    'insert rule inet dpquota tunnel_in iifname "wgdpdev0" drop',
+    'insert rule inet dpquota tunnel_out oifname "wgdpdev0" drop',
+  ].join('\n') + '\n', { flag: 'wx', mode: 0o600 })
+  invoke('g', 'nft', '-f', freeze)
+  await ping(b, 'blocked', 1)
+  for (const d of [a,b]) {
+    assert.equal(await measure(d, 3n, source, true)(), 'stop_required')
+    assert.equal(await resumeMeasurement(d, 3n)(), 'stop_required')
+  }
+  assert.equal(await balanceOf(a), '999650|14|336')
+  assert.equal(await balanceOf(b), '983616|15376|1008')
+  for (const d of [a,b]) {
+    assert.equal(await stopIfNeeded(d, show, remove), 'closed')
+    assert.equal(await resumeMeasurement(d, 3n)(), 'closed')
+    assert.equal(await sql(
+      "select count(*),sum(charged),sum(excess) from meter.event where session_id=:'s'", { s: d.session }
+    ), d === a ? '3|336|0' : '3|1008|0')
+  }
+  assert.equal(show('peers'), '')
+  assert.equal(await balanceOf(a), '999664|0|336')
+  assert.equal(await balanceOf(b), '998992|0|1008')
+  console.log('PASS IP ledger after restart: A spent 336, 14 returned, 1848 rejected bytes uncharged. B spent 1008.')
 }
 
 try {
@@ -139,9 +180,10 @@ try {
   }
   invoke('g', 'wg', 'set', 'wgdpdev0', 'private-key', root + '/devices/server.key', 'listen-port', '51821')
   for (const d of [a, b]) {
-    if (!limited) await sql("insert into meter.wallet(owner_id,credit) values (:'u',1000000)", { u: d.owner })
+    await sql("insert into meter.wallet(owner_id,credit) values (:'u',1000000)", { u: d.owner })
     invoke('g', 'wg', 'set', 'wgdpdev0', 'peer', d.key, 'allowed-ips', d.ip + '/32')
-    if (!limited) assert.equal(await reserve(d, d.owner, d === a ? 64n : 500000n, show), 'active')
+    const amount = limited ? BigInt(limits[d.name].bytes) : d === a ? 64n : 500000n
+    assert.equal(await reserve(d, d.owner, amount, limited ? source : show), 'active')
     const endpoint = native ? (d === a ? '192.0.2.1:51821' : '192.0.2.5:51821') : '127.0.0.1:1'
     invoke(
       d.name,

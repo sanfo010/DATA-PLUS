@@ -1,15 +1,18 @@
+import { acceptedBytes, type AcceptedSource, type Slot } from './accepted.js'
+import { limits } from './packet-limit.js'
 import { load, persist } from './journal.js'
 import { createHash } from 'node:crypto'
 import { sql } from './postgres.js'
 
 type Show = (field: 'transfer' | 'public-key' | 'peers') => string
 type Target = { gateway: string; key: string }
-type Binding = Target & { session: string; generation: string }
+type Binding = Target & { session: string; generation: string; slot?: Slot }
 const fingerprint = (k: string) => createHash('sha256').update(k).digest('hex')
 const ids = (b: Binding) => ({
   s: b.session,
   e: b.generation,
-  gw: fingerprint(b.gateway),
+  // Keep the unit and address bound across reservation, recovery and closure.
+  gw: fingerprint(b.slot === undefined ? b.gateway : 'ip-v1/' + limits[b.slot].ip + '/' + b.gateway),
   p: fingerprint(b.key),
 })
 
@@ -49,8 +52,17 @@ export function readCounters(show: Show, target: Target) {
   return pair
 }
 
-export async function reserve(b: Binding, owner: string, bytes: bigint, show: Show) {
-  const base = readCounters(show, b)
+function sample(b: Binding, source: Show | AcceptedSource) {
+  if (b.slot === undefined && typeof source === 'function') return readCounters(source, b)
+  if (b.slot !== undefined && typeof source !== 'function') return acceptedBytes(source, b, b.slot)
+  throw Error('Meter source mismatch')
+}
+
+export async function reserve(b: Binding, owner: string, bytes: bigint, source: Show | AcceptedSource) {
+  const base = sample(b, source)
+  if (b.slot !== undefined && (BigInt(limits[b.slot].bytes) !== bytes || base.rx !== '0' || base.tx !== '0')) {
+    throw Error('Expected a fresh IP quota matching the reservation')
+  }
   return sql(
     `set role quota_control;
     select meter.reserve(:'u',:'s',:'gw',:'p',:'e',:'amount',:'rx',:'tx');`,
@@ -58,8 +70,8 @@ export async function reserve(b: Binding, owner: string, bytes: bigint, show: Sh
   )
 }
 
-export function measure(b: Binding, seq: bigint, show: Show, end = false) {
-  const current = readCounters(show, b)
+export function measure(b: Binding, seq: bigint, source: Show | AcceptedSource, end = false) {
+  const current = sample(b, source)
   const id = { ...ids(b), seq: seq.toString() }
   const stored = persist(id, { ...current, end: String(end) })
   return sender(id, stored.event)

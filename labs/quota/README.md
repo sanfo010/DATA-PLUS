@@ -27,7 +27,7 @@ Le deuxième scénario utilise de nouvelles clés et un nouvel espace réseau. I
 
 Le plafond de A vaut 350 octets IP. Deux requêtes et deux réponses de 84 octets consomment 336 octets. Les 14 octets restants ne permettent plus de transmettre le paquet suivant. Le test exige le rejet de 20 paquets supplémentaires, vérifie que B communique, puis coupe et relève les trois interfaces. Les deux pairs doivent rester configurés, les deux essais suivants de A doivent être refusés et B doit encore communiquer. Les compteurs de rejet prouvent que les requêtes sont bien arrivées à la passerelle.
 
-Les octets IP incluent les en-têtes IP et ICMP. Ils excluent le transport chiffré et les échanges de clés. Les tentatives refusées peuvent augmenter le compteur interne du quota. Seuls les compteurs placés **après** la règle de quota mesurent le trafic accepté. Ce scénario ne débite aucun portefeuille. Un arrêt des interfaces conserve la table en mémoire. Un redémarrage complet de la machine ou une perte des règles impose de reconstruire un solde vérifié avant de réouvrir le tunnel.
+Les octets IP incluent les en-têtes IP et ICMP. Ils excluent le transport chiffré et les échanges de clés. Les tentatives refusées peuvent augmenter le compteur interne du quota. Seuls les compteurs placés **après** la règle de quota mesurent le trafic accepté. Ce scénario débite uniquement les portefeuilles fictifs du laboratoire, en octets IP acceptés. Un arrêt des interfaces conserve la table en mémoire. Un redémarrage complet de la machine ou une perte des règles impose de reconstruire un solde vérifié avant de réouvrir le tunnel.
 
 ## Limites et suite
 
@@ -42,3 +42,13 @@ Dans ce laboratoire à un seul processus de collecte, `measure` enregistre le re
 En cas de doute sur la livraison, le contrôleur doit reprendre la même session et la même séquence avec `await resumeMeasurement(binding, seq)()` avant toute nouvelle mesure. La base reconnaît un événement déjà traité et renvoie la décision actuelle. Une autre génération, une autre clé, un contenu incompatible ou un fichier illisible bloque la reprise. En cas d’échec, conserver le dossier et examiner l’état du laboratoire avant de poursuivre.
 
 Le journal utilise le répertoire privé du cluster, avec des fichiers locaux en mode 0600. La somme de contrôle détecte les altérations accidentelles. Elle suppose un répertoire de confiance. Les tests interrompent le producteur avant l’envoi puis après validation en base. Ils vérifient également le débit suivant et la restitution du solde. Le scénario suppose que le dossier et les paramètres de session restent disponibles. Le script de test supprime le dossier à sa sortie. La reprise après perte du disque ou redémarrage complet de la machine reste hors périmètre.
+
+## Vérifications des lots 1 et 2
+
+Le test de concurrence attend que deux connexions SQL distinctes soient bloquées, directement ou en chaîne, sur une ligne verrouillée par une troisième connexion. Il vérifie successivement deux réservations en concurrence, deux envois du même relevé et deux clôtures. Chaque étape échoue si les connexions ne se chevauchent pas.
+
+Le scénario natif avec plafond IP utilise des portefeuilles dédiés. Il réserve exactement le plafond de chaque appareil avant d’activer son client. Le relevé vérifie la clé de la passerelle et le lien entre clé du pair et adresse /32 avant et après la lecture. L’empreinte de la source inclut le mode de mesure IP et l’adresse afin de distinguer les mesures IP des compteurs bruts du tunnel. Les deux expériences utilisent des sessions séparées.
+
+Après le redémarrage des interfaces, le test bloque les deux sens du trafic dans la passerelle isolée avant le dernier relevé. Il réessaie chaque envoi puis vérifie la disparition des pairs avant de restituer le reliquat. Les résultats attendus sont 336 octets débités pour A, 14 restitués, 1 848 refusés sans débit et 1 008 débités pour B. Ces chiffres correspondent aux paquets du scénario de test.
+
+Ce laboratoire suppose une seule passerelle, des règles et des adresses fixes, un seul contrôleur et une table nftables conservée. Une réservation SQL seule ne bloque aucun paquet. Un déploiement sur une passerelle partagée nécessiterait notamment une exclusion des contrôleurs concurrents et une reprise sûre après disparition des compteurs.
