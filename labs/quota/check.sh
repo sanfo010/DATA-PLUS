@@ -26,7 +26,8 @@ node --import tsx --test labs/quota/ledger.test.ts
 pg_ctl -D "$lab/data" -m fast -w stop >/dev/null
 start
 node --import tsx labs/quota/restart.ts
-node --import tsx --test labs/quota/traffic.test.ts labs/quota/packet-limit.test.ts
+node --import tsx --test labs/quota/overlap.test.ts
+node --import tsx --test labs/quota/traffic.test.ts labs/quota/packet-limit.test.ts labs/quota/journal.test.ts
 case "${1:-}" in
   --native)
     bash scripts/phase9/native.sh --quota-lab

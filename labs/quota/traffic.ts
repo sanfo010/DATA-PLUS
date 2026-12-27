@@ -1,4 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { load, persist } from './journal.js'
+import { createHash } from 'node:crypto'
 import { sql } from './postgres.js'
 
 type Show = (field: 'transfer' | 'public-key' | 'peers') => string
@@ -59,14 +60,27 @@ export async function reserve(b: Binding, owner: string, bytes: bigint, show: Sh
 
 export function measure(b: Binding, seq: bigint, show: Show, end = false) {
   const current = readCounters(show, b)
-  const params = { ...ids(b), ...current, seq: seq.toString(), event: randomUUID(), end: String(end) }
-  // A retry reuses the immutable reading, including its event ID.
-  return () =>
-    sql(
+  const id = { ...ids(b), seq: seq.toString() }
+  const stored = persist(id, { ...current, end: String(end) })
+  return sender(id, stored.event)
+}
+
+// Retry the stored event without sampling newer counters or generating a new UUID.
+export function resumeMeasurement(b: Binding, seq: bigint) {
+  const id = { ...ids(b), seq: seq.toString() }
+  return sender(id, load(id).event)
+}
+
+function sender(id: ReturnType<typeof ids> & { seq: string }, event: string) {
+  return async () => {
+    const params = load(id)
+    if (params.event !== event) throw Error('Measurement changed')
+    return sql(
       `set role quota_reader;
     select meter.observe(:'s',:'gw',:'p',:'e',:'event',:'seq',:'rx',:'tx',:'end');`,
       params,
     )
+  }
 }
 
 // The disposable lab has one gateway writer. A shared gateway also needs a fenced lock.
