@@ -37,6 +37,7 @@ case "${1:-}" in
   --native)
     bash scripts/phase9/native.sh --quota-lab
     bash scripts/phase9/native.sh --packet-limit
+    bash labs/quota/households/native.sh
     ;;
   --userspace) bash scripts/phase9/userspace.sh --quota-lab ;;
   "") ;;
