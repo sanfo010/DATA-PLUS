@@ -35,3 +35,31 @@ class QuotaBlocks {
     return hash.bytes.map((v)=>v.toRadixString(16).padLeft(2,'0')).join();
   }
 }
+
+class LocalTicket {
+  final String ip;
+  final int port;
+  final String token;
+  final String pin;
+  LocalTicket._(this.ip,this.port,this.token,this.pin);
+  static LocalTicket? parse(String? raw) {
+    if(raw==null || raw.length>2200) return null;
+    final parts=raw.split('~');
+    if(parts.length!=4) return null;
+    final fields=parts.first.split('.');
+    if(fields.length!=4) return null;
+    final values=<int>[];
+    for(final field in fields){
+      final n=int.tryParse(field);
+      if(n==null || n<0 || n>255 || n.toString()!=field)return null;
+      values.add(n);
+    }
+    final private=values[0]==10 || (values[0]==172 && values[1]>=16 && values[1]<=31) || (values[0]==192 && values[1]==168);
+    final port=int.tryParse(parts[1]);
+    if(!private || (values[0]==10 && values[1]==78 && values[2]==0) ||
+       port==null || port<1024 || port>65535 || port.toString()!=parts[1] ||
+       !RegExp(r'^[a-f0-9]{32}$').hasMatch(parts[2]) ||
+       !RegExp(r'^[A-Za-z0-9_-]{256,2000}$').hasMatch(parts[3])) return null;
+    return LocalTicket._(parts[0],port,parts[2],parts[3]);
+  }
+}

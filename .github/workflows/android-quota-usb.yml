@@ -1,4 +1,4 @@
-name: DataPlus Android quota lab
+name: DataPlus Android Wi-Fi quota lab
 on:
   push:
     branches: [lab/android-quota-usb]

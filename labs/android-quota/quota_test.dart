@@ -8,6 +8,20 @@ Uint8List packet(int i){
   return data;
 }
 void main(){
+  test('Only a bounded local Wi-Fi ticket is usable',(){
+    final token=List.filled(32,'b').join();
+    final pin=List.filled(640,'A').join();
+    final tail='~41400~$token~$pin';
+    for(final ip in ['192.168.1.7','172.16.2.8','10.1.2.3']){
+      expect(LocalTicket.parse('$ip$tail')?.port,41400);
+    }
+    for(final ip in ['127.0.0.1','198.51.100.2','::1','10.78.0.1','172.32.1.4','192.168.0.256','10.01.2.3']){
+      expect(LocalTicket.parse('$ip$tail'),isNull);
+    }
+    expect(LocalTicket.parse('10.1.2.3~80~$token~$pin'),isNull);
+    expect(LocalTicket.parse('10.1.2.3~41400~bad~$pin'),isNull);
+    expect(LocalTicket.parse('10.1.2.3~41400~$token~'),isNull);
+  });
   test('A lost first response can be retried without counting twice',(){
     final b=QuotaBlocks();
     for(var i=7;i>=1;i--){expect(b.accept(packet(i)),isTrue);}

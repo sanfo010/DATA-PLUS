@@ -10,7 +10,7 @@ if out.parent != root or out.name != "usb-build" or out.exists():
     raise SystemExit("A new usb-build directory under RUNNER_TEMP is required")
 shutil.copytree("mobile", out)
 src = out / "android/app/src/main"
-shutil.copyfile("labs/usb/MainActivity.kt", src / "kotlin/com/dataplus/dataplus_mobile/MainActivity.kt")
+shutil.copyfile("labs/android-quota/MainActivity.kt", src / "kotlin/com/dataplus/dataplus_mobile/MainActivity.kt")
 shutil.copyfile("labs/android-quota/quota_lab.dart", out / "lib/quota_lab.dart")
 
 def replace(file, before, after):

@@ -30,8 +30,8 @@ class UsbTest extends StatefulWidget {
 }
 
 class _UsbTestState extends State<UsbTest> {
-  String heading = 'Test de 1 Mo · v2';
-  String info = 'Avec le câble USB et le PC, reçois 1 Mo de données fictives dans WireGuard. '
+  String heading = 'Test Wi-Fi · v3';
+  String info = 'Débranche le câble. Reste sur le même Wi-Fi privé que le PC, puis lance le test de 1 Mo fictif. '
       'Seule cette application utilisera le VPN de test vers 10.78.0.1. '
       'Aucun accès Internet par le tunnel. Utilise ce téléphone avec l’accord de son propriétaire.';
   bool busy = false;
@@ -49,23 +49,32 @@ class _UsbTestState extends State<UsbTest> {
     const user = 'usb-only';
     const device = 'local-probe';
     Socket? control;
-    RawDatagramSocket? relay;
     RawDatagramSocket? probe;
-    var stage = 'liaison USB';
+    var stage = 'préparation Wi-Fi';
     var requested = false;
     var mayHaveWritten = false;
     var missingTicket = false;
     var stopped = true;
     var removed = true;
+    var waitForWifi=false;
     var stats = '';
     var verifiedBlocks=0;
     var failure='PREPARATION';
     try {
-      final nonce = await bridge.invokeMethod<String>('nonce');
-      if (nonce == null || !RegExp(r'^[a-f0-9]{32}$').hasMatch(nonce)) {
-        missingTicket = true;
-        throw StateError('Start from PC');
+      final ticket=LocalTicket.parse(await bridge.invokeMethod<String>('nonce'));
+      if(ticket==null){
+        missingTicket=true;
+        throw StateError('Missing ticket');
       }
+      if(await bridge.invokeMethod<bool>('wifi')!=true){
+        waitForWifi=true;
+        if(mounted){
+          setState(() {busy=false;});
+          show('Vérifie le Wi-Fi', 'Débranche le câble USB, désactive tout autre VPN et vérifie ton Wi-Fi privé. Attends deux secondes puis touche de nouveau le bouton.');
+        }
+        return;
+      }
+      final nonce=ticket.token;
       if (await bridge.invokeMethod<bool>('active') != false) {
         stage = 'un autre VPN est actif';
         throw StateError('VPN busy');
@@ -81,17 +90,25 @@ class _UsbTestState extends State<UsbTest> {
         throw StateError('Local key mismatch');
       }
 
-      stage = 'passerelle USB';
-      show('Connexion USB', 'Vérification du lien avec le PC…');
-      final tcp = await Socket.connect(InternetAddress.loopbackIPv4, 38721, timeout: const Duration(seconds: 5));
-      control = tcp;
-      tcp.setOption(SocketOption.tcpNoDelay, true);
-      final udp = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
-      relay = udp;
+      stage='liaison Wi-Fi avec le PC';
+      failure='WIFI';
+      show('Connexion Wi-Fi','Vérification de la passerelle locale…');
+      bool matches(X509Certificate cert) => base64Url.encode(cert.der).replaceAll('=', '')==ticket.pin;
+      final tcp=await SecureSocket.connect(InternetAddress(ticket.ip),ticket.port,
+          timeout:const Duration(seconds:12),
+          context:SecurityContext(withTrustedRoots:false),
+          onBadCertificate:matches);
+      control=tcp;
+      final peer=tcp.peerCertificate;
+      if(peer==null || !matches(peer)){
+        tcp.destroy();
+        control=null;
+        throw StateError('Wrong PC');
+      }
+      tcp.setOption(SocketOption.tcpNoDelay,true);
       final server = Completer<String>();
       final cut = Completer<String>();
       final result = Completer<String>();
-      int? source;
       var closed = false;
       void end() {
         closed = true;
@@ -103,22 +120,12 @@ class _UsbTestState extends State<UsbTest> {
         if (line.length > 4096) {end(); return;}
         if (line.startsWith('KEY ') && !server.isCompleted) {
           server.complete(line.substring(4));
-        } else if (line.startsWith('D ') && source != null && !closed) {
-          try {udp.send(base64Decode(line.substring(2)), InternetAddress.loopbackIPv4, source!);}
-          catch (_) {end();}
         } else if (line.startsWith('CUT ') && !cut.isCompleted) {
           cut.complete(line.substring(4));
         } else if (line == 'PASS' && !result.isCompleted) {
           result.complete(line);
         }
       }, onError: (_) => end(), onDone: end);
-      udp.listen((event) {
-        if (event != RawSocketEvent.read || closed) return;
-        final d = udp.receive();
-        if (d == null || !d.address.isLoopback || d.data.length > 2048) return;
-        source ??= d.port;
-        if (d.port == source) tcp.writeln('D ${base64Encode(d.data)}');
-      }, onError: (_) => end());
       tcp.writeln('HELLO $nonce ${saved.publicKey}');
       final pub = await server.future.timeout(const Duration(seconds: 5));
       if (!RegExp(r'^[A-Za-z0-9+/]{43}=$').hasMatch(pub) || base64Encode(base64Decode(pub)) != pub) {
@@ -126,14 +133,16 @@ class _UsbTestState extends State<UsbTest> {
       }
 
       stage = 'autorisation VPN';
+      failure='VPN';
       show('Autorisation VPN', 'Confirme la demande Android pour ce test uniquement. Tu peux aussi la refuser.');
       if (await bridge.invokeMethod<bool>('prepare').timeout(const Duration(seconds: 60)) != true || closed) {
         throw StateError('Permission denied');
       }
+      if(await bridge.invokeMethod<bool>('wifi')!=true) throw StateError('Wi-Fi required');
       stage = 'ouverture WireGuard';
       await wg.initialize(interfaceName: 'DataPlusQuota').timeout(const Duration(seconds: 10));
       requested = true;
-      await wg.startVpn(serverAddress: '127.0.0.1:${udp.port}', providerBundleIdentifier: '',
+      await wg.startVpn(serverAddress: '${ticket.ip}:${ticket.port}', providerBundleIdentifier: '',
           wgQuickConfig: '''[Interface]
 PrivateKey = ${saved.privateKey}
 Address = 10.78.0.10/32
@@ -141,7 +150,7 @@ IncludedApplications = $labPackage
 
 [Peer]
 PublicKey = $pub
-Endpoint = 127.0.0.1:${udp.port}
+Endpoint = ${ticket.ip}:${ticket.port}
 AllowedIPs = 10.78.0.1/32
 PersistentKeepalive = 0
 ''').timeout(const Duration(seconds: 12));
@@ -233,7 +242,6 @@ PersistentKeepalive = 0
       // Never print raw VPN errors, configuration, keys or the USB ticket.
     } finally {
       probe?.close();
-      relay?.close();
       if (requested) {
         try {
           await wg.stopVpn().timeout(const Duration(seconds: 8));
@@ -254,16 +262,19 @@ PersistentKeepalive = 0
         if(!stopped || !removed) failure='NETTOYAGE';
         control?.writeln(passed ? 'CLOSED' : 'ERROR $failure $verifiedBlocks');
         await control?.flush().timeout(const Duration(seconds: 2));
+        await control?.close().timeout(const Duration(seconds: 2));
       } catch (_) {}
       control?.destroy();
-      finished = true;
+      finished = !waitForWifi;
       busy = false;
-      if (!stopped) {
+      if (waitForWifi) {
+        // No key or socket has been created yet.
+      } else if (!stopped) {
         show('Arrêt à vérifier', 'Ouvre les réglages VPN Android et déconnecte uniquement DataPlus Quota si nécessaire.');
       } else if (!removed) {
         show('Nettoyage incomplet', 'Étape – $stage. La suppression de la clé de test locale reste à vérifier.');
       } else if (missingTicket) {
-        show('Relance depuis le PC', 'Ferme cette application et utilise le lanceur USB sur le PC. Aucune clé créée pendant cet essai.');
+        show('Relance depuis le PC', 'Ferme cette application et utilise le lanceur Wi-Fi sur le PC. Aucune clé créée pendant cet essai.');
       } else if (passed) {
         show('Test réussi', '$stats VPN arrêté et clé de test supprimée.');
       } else {
@@ -277,7 +288,7 @@ PersistentKeepalive = 0
     backgroundColor: const Color(0xfff1f7f7),
     body: SafeArea(child: Center(child: SingleChildScrollView(padding: const EdgeInsets.all(28),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        const Text('DataPlus   /   Quota USB', style: TextStyle(color: Color(0xff135f73),fontWeight: FontWeight.bold)),
+        const Text('DataPlus   /   Quota Wi-Fi', style: TextStyle(color: Color(0xff135f73),fontWeight: FontWeight.bold)),
         const SizedBox(height: 30),
         Icon(busy ? Icons.sync : (passed ? Icons.check_circle_outline : Icons.usb_rounded),
           size: 48, color: const Color(0xff135f73)),
@@ -287,7 +298,7 @@ PersistentKeepalive = 0
         Text(info, style: const TextStyle(fontSize: 17,height: 1.45)),
         const SizedBox(height: 28),
         if (busy) const LinearProgressIndicator(),
-        if (!busy && !finished) FilledButton(onPressed: run, child: const Text('Recevoir 1 Mo par VPN')),
+        if (!busy && !finished) FilledButton(onPressed: run, child: const Text('Câble débranché · Tester le Wi-Fi')),
       ]),
     ))),
   );
