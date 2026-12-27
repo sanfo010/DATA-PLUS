@@ -28,6 +28,11 @@ start
 node --import tsx labs/quota/restart.ts
 node --import tsx --test labs/quota/overlap.test.ts
 node --import tsx --test labs/quota/traffic.test.ts labs/quota/packet-limit.test.ts labs/quota/journal.test.ts labs/quota/accepted.test.ts
+# Reuse the private database only after the original restart and ledger assertions.
+node_modules/.bin/tsc --ignoreConfig --noEmit --target es2022 --strict --module nodenext --skipLibCheck --types node labs/quota/households/*.ts
+env -i PATH="$PATH" psql -Xwq -h "$lab" -v ON_ERROR_STOP=1 -d dataplus_quota_lab -f labs/quota/households/households.sql
+node --import tsx --test labs/quota/households/households.test.ts
+node --import tsx --test labs/quota/households/parallel.test.ts
 case "${1:-}" in
   --native)
     bash scripts/phase9/native.sh --quota-lab
