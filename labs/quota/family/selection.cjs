@@ -2,7 +2,7 @@
 
 // One selector per reservation. Only explicit probe timeouts trigger fallback.
 // An invalid control message, a failed driver or a lost right stops the transfer.
-function selector({authorize,probe,activateRelay}){
+function selector({authorize,probe,activateRelay,preferDirect}){
   let path='direct',running
   async function healthy(){
     for(let i=0;i<3;i++){
@@ -28,9 +28,28 @@ function selector({authorize,probe,activateRelay}){
     if(!await healthy())throw Error('UNREACHABLE')
     return path
   }
-  return function ensure(){
+  async function retryDirect(){
+    authorize()
+    if(path!=='relay'||typeof preferDirect!=='function')throw Error('NOT RELAYED')
+    path='unknown'
+    const direct=await preferDirect()
+    authorize()
+    if(typeof direct!=='boolean')throw Error('PATH UNKNOWN')
+    path=direct?'direct':'relay'
+    if(!await healthy())throw Error('UNREACHABLE')
+    return direct
+  }
+  function ensure(){
     if(!running)running=choose().finally(()=>{running=undefined})
     return running
   }
+  ensure.tryDirect=async()=>{
+    if(running)throw Error('BUSY')
+    const result=retryDirect()
+    running=result.then(()=>path).finally(()=>{running=undefined})
+    await running
+    return result
+  }
+  return ensure
 }
 module.exports={selector}

@@ -245,4 +245,38 @@ if(process.argv[2]==='worker'){
     assert.equal(db.current(A).held,1000)
     assert.equal(db.current(A).used,0)
   })
+  const {transfer}=require('./continuite.cjs')
+  test('Un délai rejoue le même numéro sans sauter de bloc',async()=>{
+    const seen=[]
+    const result=await transfer({count:3,authorize(){},choose:()=> 'direct',
+      deliver(n){seen.push(n);return seen.length===2?null:n}})
+    assert.deepEqual(seen,[1,2,2,3])
+    assert.equal(result.retries,1)
+  })
+  test('Arrêt en cas de mauvais accusé, de perte persistante ou de révocation',async()=>{
+    const opts={count:10,authorize(){},choose:()=> 'direct'}
+    await assert.rejects(transfer({...opts,deliver:n=>n+1}),/INVALID ACK/)
+    let tries=0
+    await assert.rejects(transfer({...opts,deliver(){tries++;return null}}),/RETRY LIMIT/)
+    assert.equal(tries,3)
+    let allowed=true
+    await assert.rejects(transfer({...opts,authorize(){if(!allowed)throw Error('REFUS')},
+      deliver(n){allowed=false;return n}}),/REFUS/)
+  })
+  test('Un essai de retour infructueux garde le relais, puis le direct est vérifié',async()=>{
+    let n=0,attempts=0
+    const choose=selector({authorize(){},probe:()=>++n>3,activateRelay:()=>true,preferDirect:()=>++attempts===2})
+    assert.equal(await choose(),'relay')
+    assert.equal(await choose.tryDirect(),false)
+    assert.equal(await choose(),'relay')
+    assert.equal(await choose.tryDirect(),true)
+    assert.equal(await choose(),'direct')
+  })
+  test('Bascule ambiguë vers le direct sans reprise aveugle',async()=>{
+    let n=0
+    const choose=selector({authorize(){},probe:()=>++n>3,activateRelay:()=>true,preferDirect:()=>null})
+    await choose()
+    await assert.rejects(choose.tryDirect(),/PATH UNKNOWN/)
+    await assert.rejects(choose(),/PATH UNKNOWN/)
+  })
 }

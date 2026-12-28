@@ -666,6 +666,119 @@ add rule ip dp118 gate120 iifname "tog" oifname "toa" drop
         need(all(row[2:]==[0,0] for row in final))
         self.inventory()
 
+class Continuous(Automatic):
+    """Inject two transport losses. The external selector is not told when."""
+    def retry_direct(self):
+        phase('RETURN PROBE')
+        need('a' in self.changed)
+        self.select('a')
+        wg('set','wgdp115','peer',self.keys['g'],'endpoint',self.external+':'+self.port)
+        if self.exchange(self.health['a'],self.hub,.5):
+            self.changed.remove('a')
+            return True
+        # Retain the established relay leg on an unsuccessful attempt.
+        self.select('a')
+        wg('set','wgdp115','peer',self.keys['g'],'endpoint',self.home_endpoint('a'))
+        self.select('g')
+        wg('set','wgdp115','peer',self.keys['a'],'endpoint',self.home_endpoint('a'))
+        return False
+
+    def block(self,t,n):
+        phase('NUMBERED BLOCK')
+        need(n==self.ack+1 and 1<=n<=600)
+        control=self.transfer_id+n.to_bytes(4,'big')
+        phone=t.phone['a']
+        addr=phone.getsockname()
+        need(phone.sendto(control,t.dest)==len(control))
+        need(t.g.recvfrom(128)==(control,addr))
+        if n==101 and not self.interrupted:
+            phase('DATA LOSS')
+            need(self.rpc(b'STATS')[0]==[0,0,0,0])
+            self.apply("""
+add counter ip dp118 payload_lost
+add counter ip dp118 ack_lost
+add chain ip dp118 ack121 { type filter hook forward priority -11; policy accept; }
+add rule ip dp118 gate120 iifname "toa" oifname "tog" counter name direct_lost drop
+add rule ip dp118 gate120 iifname "tog" oifname "toa" counter name payload_lost drop
+""")
+            self.interrupted=True
+        payload=self.blocks[n-1]
+        need(t.g.sendto(control+payload,addr)==len(control)+1000)
+        if not select.select([phone],[],[],.5)[0]:
+            return False
+        frame,source=phone.recvfrom(2048)
+        need(source==t.dest and frame==control+payload)
+        if len(self.accepted)==n-1:
+            self.accepted.append(frame[len(control):])
+            t.received['a']+=1000
+        else:
+            need(len(self.accepted)==n and self.accepted[-1]==payload)
+            self.duplicates+=1
+        lose=n==180 and not self.ack_fault
+        if lose:
+            phase('ACK LOSS')
+            self.ack_fault=True
+            self.apply('add rule ip dp118 ack121 iifname "toa" oifname "tox" udp sport 51821 udp dport 41901 counter name ack_lost drop')
+        ack=b'ACK'+control
+        need(phone.sendto(ack,t.dest)==len(ack))
+        if lose:
+            need(not select.select([t.g],[],[],.5)[0])
+            self.apply('flush chain ip dp118 ack121')
+            return False
+        if not select.select([t.g],[],[],.5)[0]:
+            return False
+        need(t.g.recvfrom(128)==(ack,addr))
+        self.ack=n
+        if n%6==0:
+            t.batch(0,1)
+        if n==260:
+            phase('DIRECT RESTORED')
+            need('a' in self.changed and self.packets('direct_lost')>=4)
+            self.apply('flush chain ip dp118 gate120')
+        if n in (100,250,400,600):
+            self.select('g')
+            peer=dict(row.split() for row in wg('show','wgdp115','endpoints').splitlines())
+            endpoint=self.home_endpoint('a') if n==250 else self.links['a'][0]+':51821'
+            need(peer=={self.keys['a']:endpoint,self.keys['b']:self.home_endpoint('b')})
+            if n==400:
+                self.back=self.rpc(b'STATS')[0][:2]
+        return True
+
+    def first_transfer(self,t):
+        self.launch()
+        self.changed=set()
+        self.misses={'a':0,'b':0}
+        self.hub=self.udp('g',self.links['g'][2],41209)
+        self.health={p:self.udp(p,self.links[p][2],41209) for p in ('a','b')}
+        self.transfer_id=os.urandom(16)
+        self.blocks=[os.urandom(1000) for _ in range(600)]
+        self.accepted=[]
+        self.interrupted=self.ack_fault=False
+        self.ack=self.duplicates=0
+        self.back=None
+        reply('PATHS')
+        for _ in range(700):
+            line=sys.stdin.buffer.readline(32)
+            if line==b'END\n':
+                break
+            if line.startswith(b'BLOCK '):
+                n=int(line.split()[1])
+                reply('ACK' if self.block(t,n) else 'TIMEOUT',n)
+            elif line==b'DIRECT A\n':
+                reply('DIRECT A' if self.retry_direct() else 'RELAY A')
+            elif line==b'HEALTH\n':
+                self.commands(b'DONE\n')
+                reply('CHECKED')
+            else:
+                raise RuntimeError('Unexpected command')
+        phase('CONTINUITY VERIFICATION')
+        need(self.ack==600 and self.duplicates==1 and self.accepted==self.blocks)
+        need(self.packets('payload_lost')>=1 and self.packets('ack_lost')>=1)
+        need(self.changed=={'b'} and t.received=={'a':600000,'b':100000})
+        stats=self.rpc(b'STATS')
+        need(self.back==stats[0][:2] and min(self.back)>=200 and min(stats[1][:2])>=100)
+        self.inventory()
+
 def expect(command):
     need(sys.stdin.buffer.readline(96)==command.encode('ascii')+b'\n')
 
@@ -801,7 +914,7 @@ def main():
     os.umask(0o077)
     signal.alarm(100)
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
-    modes={():Networks,('--routed',):Routed,('--nat',):HomeNat,('--relay',):Relayed,('--auto',):Automatic}
+    modes={():Networks,('--routed',):Routed,('--nat',):HomeNat,('--relay',):Relayed,('--auto',):Automatic,('--continuous',):Continuous}
     net=modes[tuple(sys.argv[1:])]()
     try:
         net.setup()

@@ -1,5 +1,6 @@
 'use strict'
 // Keep the quota store and the session credentials in the unprivileged process.
+const {transfer}=require('./continuite.cjs')
 const {selector}=require('./selection.cjs')
 const {open}=require('./foyer.cjs')
 const {interruptedWithdrawal}=require('./pannes.cjs')
@@ -15,6 +16,7 @@ function refused(f){
 }
 let step='START'
 function label(route){
+  if(route==='continuous')return 'DP121'
   if(route==='auto')return 'DP120'
   if(route==='relay')return 'DP119'
   if(route==='nat')return 'DP118'
@@ -44,40 +46,80 @@ async function exercise(file,send,read,routed=false){
     db.reserve(A,a.session,startA,600000)
     db.reserve(B,b.session,startB,100000)
     step='FIRST_TRANSFERS'
-    if(routed==='auto'){
+    if(routed==='auto'||routed==='continuous'){
+      const continuous=routed==='continuous'
+      async function health(command){
+        if(continuous)send('HEALTH')
+        send(command)
+        const result=await read()
+        if(continuous)await expect('DONE','CHECKED')
+        return result
+      }
       step='AUTO'
       await expect('START','PATHS')
       const pathFor=(name,device,session,request)=>selector({
         authorize:()=>db.requireBooking(device,session,request),
         async probe(){
-          send('CHECK '+name)
-          const result=await read()
+          const result=await health('CHECK '+name)
           if(result==='LIVE '+name)return true
           if(result==='TIMEOUT '+name)return false
           throw Error('Invalid probe response')
         },
         async activateRelay(){
-          await expect('SWITCH '+name,'CHANGED '+name)
-          return true
+          return (await health('SWITCH '+name))==='CHANGED '+name
+        },
+        async preferDirect(){
+          send('DIRECT '+name)
+          const result=await read()
+          if(result==='DIRECT '+name)return true
+          if(result==='RELAY '+name)return false
+          throw Error('Unknown path')
         }
       })
       const pathA=pathFor('A',A,a.session,startA)
       const pathB=pathFor('B',B,b.session,startB)
       const initial=[await pathA(),await pathB()]
       check(initial[0]==='direct'&&initial[1]==='relay')
-      await expect('FIRST','PARTIAL 100000 50000')
-      pass('A direct 100000, B automatic relay 50000, distinct endpoints verified')
-      step='FAILOVER'
-      const next=[await pathA(),await pathB()]
-      check(next.every(x=>x==='relay'))
-      for(const [device,session,request,held] of [[A,a.session,startA,600000],[B,b.session,startB,100000]]){
-        db.requireBooking(device,session,request)
-        const row=db.current(device)
-        check(row.used===0&&row.held===held&&row.available===row.quota-held)
-        refused(()=>db.reserve(device,session,id(),1))
+      if(continuous){
+        step='TRANSFER'
+        const result=await transfer({
+          count:600,
+          authorize:()=>db.requireBooking(A,a.session,startA),
+          choose:pathA,tryDirect:pathA.tryDirect,
+          async deliver(n){
+            send('BLOCK '+n)
+            const response=await read()
+            if(response==='ACK '+n)return n
+            if(response==='TIMEOUT '+n)return null
+            throw Error('Invalid sequence')
+          }
+        })
+        step='RETURN'
+        check(result.path==='direct'&&result.changes===1&&result.returns===1)
+        check(result.retries===2&&result.trials===2)
+        check(await pathB()==='relay')
+        for(const [device,session,request,held] of [[A,a.session,startA,600000],[B,b.session,startB,100000]]){
+          db.requireBooking(device,session,request)
+          check(db.current(device).held===held&&db.current(device).used===0)
+        }
+        await expect('END','BOTH 600000 100000')
+        pass('lost data 101, lost ack 180, two retries, 600 unique verified blocks, duplicate ignored')
+        pass('A direct to relay to direct, first return refused then verified, B remained relayed')
+      }else{
+        await expect('FIRST','PARTIAL 100000 50000')
+        pass('A direct 100000, B automatic relay 50000, distinct endpoints verified')
+        step='FAILOVER'
+        const next=[await pathA(),await pathB()]
+        check(next.every(x=>x==='relay'))
+        for(const [device,session,request,held] of [[A,a.session,startA,600000],[B,b.session,startB,100000]]){
+          db.requireBooking(device,session,request)
+          const row=db.current(device)
+          check(row.used===0&&row.held===held&&row.available===row.quota-held)
+          refused(()=>db.reserve(device,session,id(),1))
+        }
+        await expect('FINISH','BOTH 600000 100000')
+        pass('A switched after three misses, same handshake, B retained relay, original reservations intact')
       }
-      await expect('FINISH','BOTH 600000 100000')
-      pass('A switched after three misses, same handshake, B retained relay, original reservations intact')
     }else if(routed){
       step='TRANSIT'
       if(routed==='nat'||routed==='relay'){
@@ -175,7 +217,7 @@ async function run(routed){
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dp116-'))
   let child,exit
   try{
-    child=spawn('sudo',['-n','--','/usr/bin/python3','-I','-B','-S','-u',path.join(__dirname,'wire.py'),...(routed==='auto'?['--auto']:routed==='relay'?['--relay']:routed==='nat'?['--nat']:routed?['--routed']:[])],{
+    child=spawn('sudo',['-n','--','/usr/bin/python3','-I','-B','-S','-u',path.join(__dirname,'wire.py'),...(routed==='continuous'?['--continuous']:routed==='auto'?['--auto']:routed==='relay'?['--relay']:routed==='nat'?['--nat']:routed?['--routed']:[])],{
       stdio:['pipe','pipe','ignore'],timeout:110000,shell:false})
     exit=new Promise(resolve=>{
       child.once('error',()=>resolve(false))
@@ -202,13 +244,14 @@ async function run(routed){
     fs.rmSync(dir,{recursive:true,force:true})
     check(!fs.existsSync(dir))
   }
+  if(routed==='continuous')console.log('PASS DP121 relay stopped, temporary rules removed and forwarding disabled')
   if(routed==='auto')console.log('PASS DP120 relay stopped, temporary rules removed and forwarding disabled')
   if(routed==='relay')console.log('PASS DP119 relay stopped, isolated NAT table removed and forwarding disabled')
   if(routed==='nat')console.log('PASS DP118 mapping removed and router forwarding disabled')
   console.log('PASS '+mode+' two peers removed, interfaces closed and temporary ledger removed')
 }
 async function main(){
-  for(const route of [false,true,'nat','relay','auto']){
+  for(const route of [false,true,'nat','relay','auto','continuous']){
     try{await run(route)}catch{
       console.error('FAIL '+label(route)+' '+step)
       process.exitCode=1

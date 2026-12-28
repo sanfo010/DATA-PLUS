@@ -1,4 +1,4 @@
-# DataPlus 10.20 — Choix automatique entre trajet direct et relais
+# DataPlus 10.21 — Reprise pendant un transfert et retour au direct
 
 Ce laboratoire associe un registre SQLite temporaire aux mesures de deux clients WireGuard dans des espaces réseau anonymes. Il ne modifie ni les interfaces du foyer ni une base distante. Les adresses et les identités sont fictives. Aucune route par défaut n’est créée.
 
@@ -18,7 +18,7 @@ Le test complet de la branche inclut cette étape dans la commande existante
 bash labs/quota/check.sh --native
 ~~~
 
-## Cinq parcours obligatoires
+## Six parcours obligatoires
 
 La commande native exécute d’abord la 10.16 sur des liens directs. La 10.17 refait le parcours avec de nouvelles clés et un registre neuf. Quatre espaces réseau isolent les deux clients, la passerelle du foyer et un routeur sans clé WireGuard. Le routeur relie trois sous-réseaux de documentation distincts. Seul son espace réseau active le transfert IPv4 pendant l’essai. Chaque client dispose uniquement d’une route explicite vers le point de terminaison du foyer en plus de ses routes locales et du tunnel. Aucun lien ne mène au réseau de la machine hôte.
 
@@ -51,9 +51,17 @@ Le routeur laisse A joindre le foyer directement. B ne dispose d’aucune redire
 
 Le test exige une première sélection directe pour A et une sélection du relais pour B. Après 100 000 octets utiles reçus par A et 50 000 par B, le routeur coupe uniquement le trajet direct de A. Le banc rappelle le même sélecteur pour chaque appareil. Il vérifie le changement des points de terminaison de A, la conservation de sa dernière négociation WireGuard, les compteurs du relais et les deux réservations d’origine. Les transferts se terminent avec les mêmes sessions et les confirmations en double doivent échouer.
 
-Les vérifications ont lieu à des points définis du transfert. Le test ne simule pas une perte au milieu d’un bloc de données. Les adresses des trajets sont connues à l’avance et le relais reste sélectionné après la bascule. La détection en continu, la découverte des adresses, le retour au direct et la traversée d’un réseau mobile réel restent hors de ce laboratoire.
+Les vérifications ont lieu à des points définis du transfert. Le test ne simule pas une perte au milieu d’un bloc de données. Les adresses des trajets sont connues à l’avance et le relais reste sélectionné après la bascule. La détection en continu, la découverte des adresses, le retour au direct et la traversée d’un réseau mobile réel restent hors du parcours 10.20.
 
-## Résultats exigés pour les cinq parcours
+### 10.21 — Continuité pendant le transfert
+
+Le sixième parcours utilise un transfert numéroté de 600 blocs de 1 000 octets pour A. Un identifiant aléatoire distingue le transfert, chaque bloc possède un numéro et chaque accusé doit correspondre. Le client vérifie le contenu et ignore un doublon identique. B échange un bloc tous les six blocs confirmés de A sur un canal indépendant. Le banc coupe le trajet direct pendant la réponse au bloc 101. Il perd aussi l’accusé du bloc 180 sur le relais. Ces pertes sont injectées dans le routeur virtuel et vérifiées par des compteurs. Le sélecteur ne reçoit pas le calendrier des pannes.
+
+Une expiration déclenche des sondes avant de réessayer le même bloc. Trois tentatives maximum par bloc. Le retour au direct est testé tous les 100 blocs après la bascule. La première tentative échoue, la suivante doit réussir après la remise en service du trajet. Le banc vérifie les points de terminaison, les 600 blocs reçus dans l’ordre, les deux répétitions, le doublon ignoré, les réservations et le refus des doubles débits. Le contrôle de retrait et d’épuisement suit le transfert.
+
+Les volumes portent sur le contenu unique du protocole de test. Une retransmission consomme des octets réseau. Le registre confirme chaque réservation en une fois. Une panne du système pendant le transfert, les pertes arbitraires sur un flux Internet, la facturation du trafic IP et le fonctionnement Android sur données mobiles ne sont pas couverts par cette preuve.
+
+## Résultats exigés pour les six parcours
 
 1. Les deux appareils envoient des demandes simultanées. La passerelle vérifie les deux négociations et les octets transportés. Les clients vérifient chaque réponse avant la confirmation du débit.
 2. A reçoit 600 000 octets sur 1 200 000. B reçoit 100 000 octets et réserve 200 000 de plus. À mi-parcours de cette réservation, la passerelle retire les adresses autorisées de A et vérifie le blocage. SQLite invalide son accès et inscrit le retrait à terminer dans une même transaction.
