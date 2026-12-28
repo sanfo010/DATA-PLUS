@@ -1,4 +1,4 @@
-# DataPlus 10.15b — Deux appareils du même foyer
+# DataPlus 10.16 — Révocation interrompue dans un foyer
 
 Ce laboratoire associe un registre SQLite temporaire aux mesures de deux clients WireGuard dans trois espaces réseau anonymes. Il ne modifie ni les interfaces du foyer ni une base distante. Les adresses et les identités sont fictives. Aucune route par défaut n’est créée.
 
@@ -21,8 +21,14 @@ bash labs/quota/check.sh --native
 ## Résultats exigés
 
 1. Les deux appareils envoient des demandes simultanées. La passerelle vérifie les deux négociations et les octets transportés. Les clients vérifient chaque réponse avant la confirmation du débit.
-2. A reçoit 600 000 octets sur 1 200 000. B reçoit 100 000 octets et réserve 200 000 de plus. À mi-parcours de cette réservation, le gestionnaire révoque A. La passerelle vérifie son retrait. Trois tentatives chiffrées de A doivent rester sans réponse. B termine sa réservation sur la même session et conserve 500 000 octets.
-3. Le registre est fermé puis rouvert. Les interfaces de la passerelle et de B sont arrêtées puis remontées. A reste exclu. B utilise exactement son solde, puis perd l’accès. Un octet de plus est refusé.
-4. Le test exige la disparition des interfaces et du registre temporaire. Seuls des bilans agrégés sont imprimés.
+2. A reçoit 600 000 octets sur 1 200 000. B reçoit 100 000 octets et réserve 200 000 de plus. À mi-parcours de cette réservation, la passerelle retire les adresses autorisées de A et vérifie le blocage. SQLite invalide son accès et inscrit le retrait à terminer dans une même transaction.
+3. Le superviseur interrompt trois processus successifs avec SIGKILL. Le premier s’arrête après cette transaction, le deuxième après le retrait du pair avant transmission de la réponse, le troisième après la dernière lecture réseau avant transmission de la preuve. Un quatrième processus termine le retrait. Chaque reprise garde le même identifiant et incrémente le numéro de tentative. Une tentative ancienne ne peut pas valider le retrait.
+4. Après chacun des quatre passages, trois demandes de A doivent rester sans réponse et le compteur d’envoi du client doit augmenter. B reçoit chaque fois 25 000 octets sur la même session. Sa réservation doit être confirmée une seule fois et il lui reste 500 000 octets.
+5. Le registre est fermé puis rouvert. Les interfaces de la passerelle et de B sont arrêtées puis remontées. A reste exclu. B utilise exactement son solde, puis perd l’accès. Un octet de plus est refusé.
+6. Le test exige la disparition des interfaces et du registre temporaire. Seuls des bilans agrégés sont imprimés.
 
-Les quotas portent sur les octets utiles de ce protocole d’essai. Seul le processus de test dirige les transferts. Une réservation sans confirmation reste bloquée. L’autorisation de l’administrateur et les confirmations des clients sont internes au laboratoire. Ce scénario ne couvre pas le redémarrage du système, les téléphones physiques, la traversée d’Internet ni la restauration après une panne entre la décision de révocation et le retrait du pair.
+## Portée
+
+La base temporaire est créée au format 2, sans migration depuis la 10.15b. Le registre conserve des empreintes. Le superviseur fournit la clé publique cible et vérifie l’identité de la passerelle. Le scénario traite un seul retrait en attente. Le superviseur et la passerelle restent actifs pendant les pannes des processus de retrait.
+
+Les quotas portent sur les octets utiles du protocole d’essai. Seul le processus de test dirige les transferts. Une réservation sans confirmation reste bloquée. L’approbation et les confirmations sont internes au laboratoire. L’essai ne couvre pas une interruption avant la première transaction de retrait, un redémarrage du système, une panne du superviseur, les téléphones physiques ou la traversée d’Internet.

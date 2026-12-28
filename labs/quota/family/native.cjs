@@ -1,6 +1,7 @@
 'use strict'
 // Keep the quota store and the session credentials in the unprivileged process.
 const {open}=require('./foyer.cjs')
+const {interruptedWithdrawal}=require('./pannes.cjs')
 const {spawn}=require('node:child_process')
 const {createInterface}=require('node:readline')
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path')
@@ -14,17 +15,19 @@ function refused(f){
 let step='START'
 async function exercise(file,send,read){
   const H=id(),A=id(),B=id()
-  const dbOpen=create=>open(file,H,{create})
-  let db=dbOpen(true)
+  let db
   async function expect(command,answer){
     send(command)
     check((await read())===answer)
   }
   try{
     step='NAMESPACES'
-    const keys=/^KEYS ([A-Za-z0-9+/]{43}=) ([A-Za-z0-9+/]{43}=)$/.exec(await read())
+    const keys=/^KEYS ([A-Za-z0-9+/]{43}=) ([A-Za-z0-9+/]{43}=) ([A-Za-z0-9+/]{43}=)$/.exec(await read())
     check(keys&&keys[1]!==keys[2])
-    const [,ka,kb]=keys
+    const [,ka,kb,gateway]=keys
+    check(gateway!==ka&&gateway!==kb)
+    const dbOpen=create=>open(file,H,{create,gateway})
+    db=dbOpen(true)
     step='APPROVAL'
     const a=db.connect(A,ka,db.approve(A,ka,1200000).ticket)
     const b=db.connect(B,kb,db.approve(B,kb,800000).ticket)
@@ -37,27 +40,45 @@ async function exercise(file,send,read){
     check(db.confirm(B,b.session,startB,100000).available===700000)
     refused(()=>db.confirm(B,b.session,startB,100000))
     refused(()=>db.reserve(B,a.session,id(),1000))
-    console.log('PASS DP115B both tunnels active, verified payload A=600000 B=100000, duplicate and crossed session refused')
+    console.log('PASS DP116 both tunnels active, verified payload A=600000 B=100000, duplicate and crossed session refused')
     step='HALF'
     const ongoing=id()
     db.reserve(B,b.session,ongoing,200000)
     await expect('CONTINUE','HALF 200000')
     check(db.current(B).held===200000)
     step='REVOKE_A'
-    // The lab has one dispatcher. It issues no further payload command until
-    // the driver has removed A, verified the peer set and checked three probes.
-    const cut=db.revoke(A)
-    check(cut.revoked===1&&cut.available===600000)
-    await expect('CUT_A','ONLY_B 300000')
-    refused(()=>db.reserve(A,a.session,id(),1000))
-    refused(()=>db.connect(A,ka,a.ticket))
+    const driver={
+      async read(target){
+        check(target===ka)
+        send('READ')
+        const m=/^VIEW ([A-Za-z0-9+/]{43}=) ([A-Za-z0-9+/]{43}=) (active|blocked|absent)$/.exec(await read())
+        check(m)
+        return {gateway:m[1],target:m[2],status:m[3]}
+      },
+      async block(target){check(target===ka);await expect('BLOCK','BLOCKED')},
+      async remove(target){check(target===ka);await expect('REMOVE','REMOVED')}
+    }
+    const points=['COMMIT','LOST_REPLY','BEFORE_VERIFY','RECOVERED']
+    await interruptedWithdrawal({file,home:H,gateway,device:A,target:ka},driver,db,async i=>{
+      step=points[i]
+      const cut=db.current(A)
+      check(cut.revoked===1&&cut.available===600000&&cut.held===0)
+      refused(()=>db.reserve(A,a.session,id(),1000))
+      refused(()=>db.connect(A,ka,a.ticket))
+      const other=db.current(B)
+      check(other.held===200000&&other.used===100000&&other.available===500000)
+      const bytes=225000+i*25000
+      await expect('PROBE','PROBE '+(i+1)+' '+bytes)
+      console.log('PASS DP116 '+step+' A 0/3 B received='+bytes+' pending='+db.pending().length)
+    })
     const ongoingResult=db.confirm(B,b.session,ongoing,200000)
     check(ongoingResult.held===0&&ongoingResult.available===500000&&ongoingResult.used===300000)
-    console.log('PASS DP115B removed A with 600000 left, A 0/3, B completed the same reservation, B remaining=500000')
+    console.log('PASS DP116 A removed with 600000 left, A 0/12, B completed the same reservation, B remaining=500000')
     step='REOPEN'
     db.close()
     db=null
     db=dbOpen(false)
+    check(db.pending().length===0&&db.removal(A).state==='verified')
     check(db.current(A).revoked===1&&db.current(A).used===600000)
     refused(()=>db.connect(A,ka,a.ticket))
     refused(()=>db.reserve(A,a.session,id(),1000))
@@ -73,12 +94,12 @@ async function exercise(file,send,read){
     refused(()=>db.reserve(B,b.session,id(),1))
     refused(()=>db.connect(B,kb,b.ticket))
     check(db.current(B).used===800000&&db.current(B).revoked===0&&db.current(A).used===600000)
-    console.log('PASS DP115B after reopening SQLite and cycling the interfaces A 0/3, B reached 800000, B 0/3 at zero')
+    console.log('PASS DP116 after reopening SQLite and cycling the interfaces A 0/3, B reached 800000, B 0/3 at zero')
   }finally{db?.close()}
 }
 async function main(){
   check(process.platform==='linux'&&process.getuid()!==0)
-  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dp115b-'))
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dp116-'))
   let child,exit
   try{
     child=spawn('sudo',['-n','--','/usr/bin/python3','-I','-B','-S','-u',path.join(__dirname,'wire.py')],{
@@ -89,7 +110,15 @@ async function main(){
     })
     child.stdin.on('error',()=>{})
     const stream=createInterface({input:child.stdout})[Symbol.asyncIterator]()
-    const read=async()=>{const item=await stream.next();check(!item.done);return item.value}
+    const read=async()=>{
+      const item=await stream.next()
+      check(!item.done)
+      if(/^FAIL [A-Z0-9 -]{1,40}$/.test(item.value)){
+        step+=' '+item.value
+        throw Error('Gateway failure')
+      }
+      return item.value
+    }
     await exercise(path.join(dir,'quota.sqlite'),cmd=>child.stdin.write(cmd+'\n'),read)
     step='CLEANUP'
     check(await read()==='CLEAN')
@@ -100,7 +129,7 @@ async function main(){
     fs.rmSync(dir,{recursive:true,force:true})
     check(!fs.existsSync(dir))
   }
-  console.log('PASS DP115B two peers removed, interfaces closed and temporary ledger removed')
+  console.log('PASS DP116 two peers removed, interfaces closed and temporary ledger removed')
 }
 module.exports={exercise}
-if(require.main===module)main().catch(()=>{console.error('FAIL DP115B '+step);process.exitCode=1})
+if(require.main===module)main().catch(()=>{console.error('FAIL DP116 '+step);process.exitCode=1})

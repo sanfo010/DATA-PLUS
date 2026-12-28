@@ -132,4 +132,72 @@ if(process.argv[2]==='worker'){
     const bytes=fs.readFileSync(x.file)
     for(const v of [ka,kb,x.a.session,x.a.ticket,x.b.session,x.b.ticket])assert.ok(!bytes.includes(v))
   })
+  const gateway=Buffer.alloc(32,11).toString('base64')
+  function linked(t){
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dp116-'))
+    const file=path.join(dir,'lab.db')
+    const db=open(file,H,{create:true,gateway})
+    t.after(()=>{db.close();fs.rmSync(dir,{recursive:true,force:true})})
+    const a=db.connect(A,ka,db.approve(A,ka,1200000).ticket)
+    const b=db.connect(B,kb,db.approve(B,kb,800000).ticket)
+    let status='active'
+    const driver={
+      async read(target){return {target,gateway,status}},
+      async block(target){assert.equal(target,ka);status='blocked'},
+      async remove(target){assert.equal(target,ka);status='absent'}
+    }
+    return {db,file,a,b,driver}
+  }
+  test('La passerelle, la cible et la mise en quarantaine doivent être vérifiées',async t=>{
+    const {db,file,driver}=linked(t)
+    assert.throws(()=>open(file,H,{gateway:kb}),/REFUS/)
+    assert.throws(()=>open(file,H),/REFUS/)
+    assert.throws(()=>db.revoke(A),/REFUS/)
+    await assert.rejects(db.withdraw(A,kb,driver),/REFUS/)
+    for(const wrong of [{gateway:kb},{target:kb},{status:'unknown'}]){
+      const read=async()=>({target:ka,gateway,status:'absent',...wrong})
+      await assert.rejects(db.withdraw(A,ka,{...driver,read}),/REFUS/)
+    }
+    await assert.rejects(db.withdraw(A,ka,{...driver,block:async()=>{}}),/REFUS/)
+    assert.equal(db.removal(A),null)
+    assert.equal(db.current(A).revoked,0)
+    assert.equal((await driver.read(ka)).status,'active')
+  })
+  test('Un retrait annoncé sans preuve reste à terminer après réouverture',async t=>{
+    const {db,file,a,b,driver}=linked(t)
+    db.reserve(A,a.session,req(1),100000)
+    db.reserve(B,b.session,req(2),200000)
+    const before=db.current(B)
+    await assert.rejects(db.withdraw(A,ka,{...driver,remove:async()=>{}}),/REFUS/)
+    const job=db.removal(A)
+    assert.equal(job.state,'pending')
+    const recovery=open(file,H,{gateway})
+    try{
+      assert.deepEqual(recovery.pending(),[A])
+      assert.throws(()=>recovery.connect(A,ka,a.ticket),/REFUS/)
+      assert.throws(()=>recovery.confirm(A,a.session,req(1),100000),/REFUS/)
+      assert.equal(recovery.current(A).held,100000)
+      const result=await recovery.withdraw(A,ka,driver)
+      assert.deepEqual(result,{...job,epoch:2,state:'verified'})
+      assert.deepEqual(recovery.pending(),[])
+      assert.deepEqual(recovery.current(B),before)
+      assert.equal(recovery.confirm(B,b.session,req(2),200000).used,200000)
+    }finally{recovery.close()}
+  })
+  test('Un ancien processus ne peut pas valider à la place de son successeur',async t=>{
+    const {db,file,driver}=linked(t)
+    const next=open(file,H,{gateway})
+    try{
+      let latest
+      async function remove(target){
+        await driver.remove(target)
+        latest=await next.withdraw(A,ka,driver)
+      }
+      await assert.rejects(db.withdraw(A,ka,{...driver,remove}),/REFUS/)
+      assert.equal(latest.state,'verified')
+      assert.equal(latest.epoch,2)
+      assert.deepEqual(db.removal(A),latest)
+      assert.deepEqual(db.pending(),[])
+    }finally{next.close()}
+  })
 }

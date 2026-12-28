@@ -188,7 +188,7 @@ class Traffic:
 
 def scenario(net):
     t=Traffic(net)
-    reply('KEYS',net.keys['a'],net.keys['b'])
+    reply('KEYS',net.keys['a'],net.keys['b'],net.keys['g'])
     phase('BOTH')
     expect('START')
     net.allow()
@@ -201,12 +201,57 @@ def scenario(net):
     before=net.counters('b')
     reply('HALF',t.received['b'])
     phase('CUT A')
-    expect('CUT_A')
-    net.remove('a')
-    t.denied('a')
-    t.batch(0,100)
-    need(net.counters('b')>before)
-    reply('ONLY_B',t.received['b'])
+    def inspection():
+        net.select('g')
+        public=wg('show','wgdp115','public-key')
+        need(public==net.keys['g'])
+        peers=set(wg('show','wgdp115','peers').split())
+        need(peers in ({net.keys['a'],net.keys['b']},{net.keys['b']}))
+        allowed={row.split()[0]:row.split()[1:] for row in wg('show','wgdp115','allowed-ips').splitlines()}
+        need(set(allowed)==peers and allowed[net.keys['b']]==['10.78.0.11/32'])
+        if net.keys['a'] not in peers:
+            return 'absent'
+        target=allowed[net.keys['a']]
+        if target==['10.78.0.10/32']:
+            return 'active'
+        need(target in ([],['(none)']))
+        return 'blocked'
+
+    # Keep the other client live throughout three controlled process deaths.
+    # Only these fixed operations are accepted on the private parent pipe.
+    probes=0
+    for _ in range(48):
+        command=sys.stdin.buffer.readline(32)
+        if command==b'READ\n':
+            phase('DRIVER READ')
+            status=inspection()
+            reply('VIEW',net.keys['g'],net.keys['a'],status)
+        elif command==b'BLOCK\n':
+            phase('DRIVER BLOCK')
+            need(inspection()=='active')
+            wg('set','wgdp115','peer',net.keys['a'],'allowed-ips','')
+            need(inspection()=='blocked')
+            reply('BLOCKED')
+        elif command==b'REMOVE\n':
+            phase('DRIVER REMOVE')
+            need(inspection()=='blocked')
+            net.remove('a')
+            need(inspection()=='absent')
+            reply('REMOVED')
+        elif command==b'PROBE\n':
+            phase('DRIVER PROBE')
+            need(inspection()==('blocked' if probes==0 else 'absent'))
+            t.denied('a')
+            t.batch(0,25)
+            need(net.counters('b')>before)
+            before=net.counters('b')
+            probes+=1
+            reply('PROBE',probes,t.received['b'])
+            if probes==4:
+                break
+        else:
+            raise RuntimeError('control')
+    need(probes==4 and t.received['b']==300000 and inspection()=='absent')
     phase('RESTART')
     expect('RESTART')
     net.restart()
