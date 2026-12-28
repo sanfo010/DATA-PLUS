@@ -37,7 +37,7 @@ class MainActivity : FlutterActivity() {
                     if (scanning != null || waiting != null || vpnPresent()) {
                         result.success(null)
                     } else {
-                        val request = Intent(this, com.journeyapps.barcodescanner.CaptureActivity::class.java)
+                        val request = android.content.Intent(this, com.journeyapps.barcodescanner.CaptureActivity::class.java)
                         request.action = "com.google.zxing.client.android.SCAN"
                         request.putExtra("SCAN_FORMATS", "QR_CODE")
                         request.putExtra("PROMPT_MESSAGE", "Cadre le QR DataPlus affiché sur ton PC")
