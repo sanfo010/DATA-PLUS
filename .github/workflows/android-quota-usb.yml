@@ -1,4 +1,4 @@
-name: DataPlus Android local QR quota lab
+name: DataPlus Android mobile QR quota lab
 on:
   push:
     branches: [lab/android-quota-usb]
@@ -27,7 +27,7 @@ jobs:
           flutter-version: "3.44.4"
           channel: stable
           cache: false
-      - name: Build a separate local-only test app with no remote credentials
+      - name: Build a separate mobile test app with no remote credentials
         run: |
           python3 labs/android-quota/prepare.py "$RUNNER_TEMP/usb-build"
           cd "$RUNNER_TEMP/usb-build"
@@ -43,7 +43,7 @@ jobs:
           cd "$RUNNER_TEMP/usb-build/build/app/outputs/flutter-apk"
           "$tools/apksigner" verify app-release.apk
           "$tools/aapt" dump badging app-release.apk > "$RUNNER_TEMP/badging"
-          grep -F "package: name='com.dataplus.dataplus_mobile.quotausb'" "$RUNNER_TEMP/badging"
+          grep -F "package: name='com.dataplus.dataplus_mobile.quotamobile6'" "$RUNNER_TEMP/badging"
           "$tools/aapt" dump xmltree app-release.apk AndroidManifest.xml > "$RUNNER_TEMP/manifest"
           grep -F 'android.permission.BIND_VPN_SERVICE' "$RUNNER_TEMP/manifest"
           grep -F 'android.permission.INTERNET' "$RUNNER_TEMP/manifest"

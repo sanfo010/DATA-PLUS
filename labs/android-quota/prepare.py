@@ -24,9 +24,9 @@ replace(manifest, '<application', '''<uses-permission android:name="android.perm
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.CAMERA"/>
     <application''')
-replace(manifest, 'android:label="dataplus_mobile"', 'android:label="DataPlus Quota"')
+replace(manifest, 'android:label="dataplus_mobile"', 'android:label="DataPlus Mobile Test"')
 replace(src.parent.parent / "build.gradle.kts", 'applicationId = "com.dataplus.dataplus_mobile"',
-        'applicationId = "com.dataplus.dataplus_mobile.quotausb"')
+        'applicationId = "com.dataplus.dataplus_mobile.quotamobile6"')
 
 shutil.copyfile("labs/android-quota/quota_blocks.dart", out/"lib/quota_blocks.dart")
 shutil.copyfile("labs/android-quota/quota_test.dart", out/"test/quota_test.dart")

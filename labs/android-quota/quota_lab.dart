@@ -10,8 +10,105 @@ import 'device_peers/device_peer_client.dart' show newIdempotencyKey;
 import 'security/wireguard_key_generator.dart';
 
 const bridge = MethodChannel('dataplus/usb');
-const labPackage = 'com.dataplus.dataplus_mobile.quotausb';
+const labPackage = 'com.dataplus.dataplus_mobile.quotamobile6';
 const host = '10.78.0.1';
+
+// A private TLS stream and WireGuard packets share the temporary transport.
+// Only the QR-selected server can authenticate the inner TLS connection.
+class MobileLink {
+  final WebSocket stream;
+  final ServerSocket local;
+  final RawDatagramSocket udp;
+  final HttpClient client;
+  Socket? back;
+  int? peer;
+  bool closed=false;
+  int bytes=0;
+  int get port=>udp.port;
+  MobileLink(this.stream,this.local,this.udp,this.client);
+
+  static Future<MobileLink> open(LocalTicket ticket,int round) async {
+    final client=HttpClient()..connectionTimeout=const Duration(seconds:12);
+    client.findProxy=(_)=>'DIRECT';
+    client.connectionFactory=(uri,proxyHost,proxyPort) {
+      if(uri.host!=ticket.domain || uri.port!=443 || proxyHost!=null){
+        throw StateError('Unexpected origin');
+      }
+      return Socket.startConnect(uri.host,uri.port);
+    };
+    WebSocket? ws;
+    ServerSocket? listener;
+    RawDatagramSocket? packets;
+    try{
+      ws=await WebSocket.connect('wss://${ticket.domain}/mobile',customClient:client,
+        compression:CompressionOptions.compressionOff).timeout(const Duration(seconds:20));
+      ws.pingInterval=const Duration(seconds:18);
+      listener=await ServerSocket.bind(InternetAddress.loopbackIPv4,0);
+      packets=await RawDatagramSocket.bind(InternetAddress.loopbackIPv4,listener.port,reuseAddress:false);
+      final link=MobileLink(ws,listener,packets,client);
+      await link.start(ticket.pass(round));
+      return link;
+    }catch(_){
+      packets?.close();
+      await listener?.close();
+      unawaited(ws?.close());
+      client.close(force:true);
+      rethrow;
+    }
+  }
+  Future<void> start(String pass) async {
+    final ready=Completer<bool>();
+    void stop(){
+      if(!ready.isCompleted)ready.complete(false);
+      close();
+    }
+    stream.listen((dynamic message){
+      if(closed)return;
+      try{
+        if(!ready.isCompleted){
+          if(message!='READY')throw StateError('Rejected');
+          ready.complete(true);
+          return;
+        }
+        if(message is! List<int> || message.length<2 || message.length>65537)throw StateError('Invalid');
+        bytes+=message.length;
+        if(bytes>3200000)throw StateError('Limit');
+        final body=message.sublist(1);
+        if(message.first==0 && back!=null){
+          back!.add(body);
+        }else if(message.first==1 && peer!=null && body.length>=32 && body.length<=2048){
+          if(udp.send(body,InternetAddress.loopbackIPv4,peer!)!=body.length)stop();
+        }else{stop();}
+      }catch(_){stop();}
+    },onError:(_)=>stop(),onDone:stop);
+    stream.add('DP6 $pass');
+    if(!await ready.future.timeout(const Duration(seconds:9)))throw StateError('No link');
+    local.listen((s){
+      if(back!=null || closed){s.destroy();return;}
+      back=s;
+      s.setOption(SocketOption.tcpNoDelay,true);
+      s.listen((data){
+        if(!closed)stream.add(Uint8List.fromList([0,...data]));
+      },onError:(_)=>stop(),onDone:stop);
+    },onError:(_)=>stop());
+    udp.listen((event){
+      if(closed || event!=RawSocketEvent.read)return;
+      final d=udp.receive();
+      if(d==null || d.address.address!='127.0.0.1'||d.data.length<32 || d.data.length>2048)return;
+      if(peer==null && d.data.length==148 && d.data.first==1)peer=d.port;
+      if(d.port==peer)stream.add(Uint8List.fromList([1,...d.data]));
+    },onError:(_)=>stop());
+  }
+  void close(){
+    if(closed)return;
+    closed=true;
+    udp.close();
+    back?.destroy();
+    unawaited(local.close());
+    unawaited(stream.close());
+    client.close(force:true);
+  }
+}
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -29,10 +126,11 @@ class UsbTest extends StatefulWidget {
 }
 
 class _UsbTestState extends State<UsbTest> {
-  String heading='Reconnecter ce téléphone · v5';
-  String info='Sur le même Wi-Fi privé, scanne un seul QR. Compare le repère du PC. Garde cet écran ouvert pendant les redémarrages du service. '
-    'La caméra lit le QR localement sans photo enregistrée. Les clés de test restent en mémoire pendant cet essai. '
-    'Seule cette application utilise le VPN vers 10.78.0.1 pour 1 Mo fictif, sans Internet. Utilise cet appareil avec l’accord de son propriétaire.';
+  String heading='Essai mobile · v6';
+  String info='Coupe le Wi-Fi, active les données mobiles et débranche le câble. '
+    'Avec autorisation, scanne le QR du PC. Compare les repères avant d’accepter. '
+    'Le test passe par Cloudflare qui voit les adresses IP et le volume. Prévois 1 Mo utile plus les échanges techniques sur ton forfait. '
+    'Seule cette application utilise le VPN vers 10.78.0.1. Aucun accès Internet dans le VPN. La caméra ne conserve pas de photo.';
   WireGuardKeyPair? identity;
   bool busy = false;
   bool finished = false;
@@ -48,8 +146,9 @@ class _UsbTestState extends State<UsbTest> {
     final wg = WireGuardFlutter.instance;
     String? token;
     SecureSocket? control;
+    MobileLink? link;
     RawDatagramSocket? probe;
-    var stage='préparation Wi-Fi';
+    var stage='préparation mobile';
     var requested=false;
     var waitForWifi=false;
     var failure='PREPARATION';
@@ -69,20 +168,20 @@ class _UsbTestState extends State<UsbTest> {
       }catch(_){return false;}
     }
     try {
-      if(await bridge.invokeMethod<bool>('wifi')!=true){
+      if(await bridge.invokeMethod<bool>('mobile')!=true){
         waitForWifi=true;
         if(mounted){
           setState(() {busy=false;});
-          show('Vérifie le Wi-Fi', 'Débranche le câble USB, désactive tout autre VPN et vérifie ton Wi-Fi privé. Attends deux secondes puis touche de nouveau le bouton.');
+          show('Données mobiles requises', 'Débranche le câble USB, désactive tout autre VPN et coupe le Wi-Fi et active les données mobiles. Attends deux secondes puis touche de nouveau le bouton.');
         }
         return;
       }
       stage='lecture du QR';
       final ticket=LocalTicket.parse(await bridge.invokeMethod<String>('scan'));
-      if(ticket==null || await bridge.invokeMethod<bool>('local',ticket.ip)!=true ||
-          await bridge.invokeMethod<bool>('wifi')!=true) {
+      if(ticket==null || 
+          await bridge.invokeMethod<bool>('mobile')!=true) {
         waitForWifi=true;
-        show('Scan à reprendre','Vérifie la permission caméra, le QR de ton PC et le Wi-Fi privé. Aucun VPN ouvert.');
+        show('Scan à reprendre','Vérifie la permission caméra, le QR de ton PC et les données mobiles. Aucun VPN ouvert.');
         return;
       }
       final nonce=ticket.token;
@@ -95,26 +194,19 @@ class _UsbTestState extends State<UsbTest> {
       for (var round=0;round<3;round++){
         final size=round==0?600:400;
         final offset=round==0?0:600;
-        stage=round==0?'liaison Wi-Fi avec le PC':round==1?'reconnexion au PC':'vérification de la révocation';
+        stage=round==0?'liaison mobile avec le PC':round==1?'reconnexion au PC':'vérification de la révocation';
         failure='WIFI';
-        show(round==0?'Connexion Wi-Fi':round==1?'600 000 octets reçus':'1 Mo vérifié',
+        show(round==0?'Connexion mobile':round==1?'600 000 octets reçus':'1 Mo vérifié',
           round==0?'Vérification du PC…':round==1?'Le service redémarre. Reconnexion automatique sans nouveau QR…':'Le PC a révoqué cet appareil. Vérification du refus…');
         if(round>0)await Future<void>.delayed(const Duration(milliseconds:1200));
-        SecureSocket? attempt;
-        for(var i=0;i<(round==0?1:14);i++){
-          if(await bridge.invokeMethod<bool>('wifi')!=true || await bridge.invokeMethod<bool>('local',ticket.ip)!=true)throw StateError('Network changed');
-          try{
-            attempt=await SecureSocket.connect(InternetAddress(ticket.ip),ticket.port,
-              timeout:Duration(seconds:round==0?12:3),context:SecurityContext(withTrustedRoots:false),
-              onBadCertificate:(cert)=>ticket.matches(cert.der));
-            break;
-          } on SocketException {
-            if(round==0)rethrow;
-            await Future<void>.delayed(const Duration(milliseconds:650));
-          }
-        }
-        if(attempt==null)throw StateError('Unavailable');
-        final SecureSocket tcp=attempt;
+        if(await bridge.invokeMethod<bool>('mobile')!=true)throw StateError('Network changed');
+        stage='relais temporaire';
+        final current=await MobileLink.open(ticket,round);
+        link=current;
+        stage='certificat du PC';
+        final tcp=await SecureSocket.connect(InternetAddress.loopbackIPv4,current.port,
+          timeout:const Duration(seconds:18),context:SecurityContext(withTrustedRoots:false),
+          onBadCertificate:(cert)=>ticket.matches(cert.der));
         control=tcp;
         final peer=tcp.peerCertificate;
         if(peer==null||!ticket.matches(peer.der))throw StateError('Wrong PC');
@@ -176,11 +268,11 @@ class _UsbTestState extends State<UsbTest> {
       if (await bridge.invokeMethod<bool>('prepare').timeout(const Duration(seconds: 60)) != true || closed) {
         throw StateError('Permission denied');
       }
-      if(await bridge.invokeMethod<bool>('wifi')!=true) throw StateError('Wi-Fi required');
+      if(await bridge.invokeMethod<bool>('mobile')!=true) throw StateError('Cellular required');
       stage = 'ouverture WireGuard';
-      await wg.initialize(interfaceName: 'DataPlusQuota').timeout(const Duration(seconds: 10));
+      await wg.initialize(interfaceName: 'DataPlusTest6').timeout(const Duration(seconds: 10));
       requested = true;
-      await wg.startVpn(serverAddress: '${ticket.ip}:${ticket.port}', providerBundleIdentifier: '',
+      await wg.startVpn(serverAddress: '127.0.0.1:${current.port}', providerBundleIdentifier: '',
           wgQuickConfig: '''[Interface]
 PrivateKey = ${saved.privateKey}
 Address = 10.78.0.10/32
@@ -188,7 +280,7 @@ IncludedApplications = $labPackage
 
 [Peer]
 PublicKey = $pub
-Endpoint = ${ticket.ip}:${ticket.port}
+Endpoint = 127.0.0.1:${current.port}
 AllowedIPs = 10.78.0.1/32
 PersistentKeepalive = 0
 ''').timeout(const Duration(seconds: 12));
@@ -284,6 +376,8 @@ PersistentKeepalive = 0
         await tcp.flush();
         if(await next.future.timeout(const Duration(seconds:16))!='NEXT')throw StateError('No restart');
         tcp.destroy();
+        current.close();
+        link=null;
         control=null;
       }
     }catch(_){
@@ -299,6 +393,7 @@ PersistentKeepalive = 0
         await control?.flush().timeout(const Duration(seconds:2));
       }catch(_){}
       control?.destroy();
+      link?.close();
       removedForRetry=stopped;
       passed=success&&stopped;
       finished=!waitForWifi;
@@ -306,11 +401,11 @@ PersistentKeepalive = 0
       if(waitForWifi){
         if(mounted)setState((){});
       }else if(!stopped){
-        show('Arrêt à vérifier','Dans les réglages VPN, déconnecte uniquement DataPlus Quota.');
+        show('Arrêt à vérifier','Dans les réglages VPN, déconnecte uniquement DataPlus Mobile Test.');
       }else if(passed){
-        show('Test réussi','Un QR, deux tunnels. 600 000 puis 400 000 octets reçus. Reconnexion refusée après révocation. VPN arrêté, clés de test libérées.');
+        show('OK DP122-MOBILE','Un QR, deux tunnels. 600 000 puis 400 000 octets reçus. Reconnexion refusée après révocation. VPN arrêté, clés de test libérées.');
       }else{
-        show('Test interrompu','Étape en cause – $stage. $verifiedBlocks blocs sur 1 000. Code $failure. Aucun tunnel de test maintenu.');
+        show('Test interrompu',"Étape en cause – $stage. $verifiedBlocks blocs sur 1 000. Code ${failure=='WIFI'?'MOBILE':failure}. Aucun tunnel de test maintenu.");
       }
     }
   }
@@ -320,7 +415,7 @@ PersistentKeepalive = 0
     backgroundColor: const Color(0xfff1f7f7),
     body: SafeArea(child: Center(child: SingleChildScrollView(padding: const EdgeInsets.all(28),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        const Text('DataPlus   /   Quota Wi-Fi', style: TextStyle(color: Color(0xff135f73),fontWeight: FontWeight.bold)),
+        const Text('DataPlus   /   Essai mobile', style: TextStyle(color: Color(0xff135f73),fontWeight: FontWeight.bold)),
         const SizedBox(height: 30),
         Icon(busy ? Icons.sync : (passed ? Icons.check_circle_outline : Icons.qr_code_scanner),
           size: 48, color: const Color(0xff135f73)),

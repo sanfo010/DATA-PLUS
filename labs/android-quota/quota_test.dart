@@ -9,27 +9,25 @@ Uint8List packet(int i){
   return data;
 }
 void main(){
-  test('Only a bounded local Wi-Fi ticket is usable',(){
+  test('Public transport is bound to a single temporary host and separate passes',(){
     final token=List.filled(32,'b').join();
     final pin=List.filled(64,'a').join();
-    final tail='~41400~$token~$pin';
-    for(final ip in ['192.168.1.7','172.16.2.8','10.1.2.3']){
-      expect(LocalTicket.parse('DP5~$ip$tail')?.port,41400);
+    final t=LocalTicket.parse('DP6~test-one~$token~$pin')!;
+    expect(t.domain,'test-one.trycloudflare.com');
+    expect(t.pass(0),isNot(t.pass(1)));
+    expect(t.pass(0).length,64);
+    for(final bad in ['127.0.0.1','a.b','name@evil','evil:80','hi/path',' dns','-public','abc-']){
+      expect(LocalTicket.parse('DP6~$bad~$token~$pin'),isNull);
     }
-    for(final ip in ['127.0.0.1','198.51.100.2','::1','10.78.0.1','172.32.1.4','192.168.0.256','10.01.2.3']){
-      expect(LocalTicket.parse('DP5~$ip$tail'),isNull);
-    }
-    expect(LocalTicket.parse('DP5~10.1.2.3~80~$token~$pin'),isNull);
-    expect(LocalTicket.parse('DP5~10.1.2.3~41400~bad~$pin'),isNull);
-    expect(LocalTicket.parse('DP5~10.1.2.3~41400~$token~'),isNull);
+    expect(LocalTicket.parse('DP5~test-one~$token~$pin'),isNull);
   });
   test('The QR binds the local server certificate and a device-specific mark',(){
     final nonce=List.filled(32,'b').join();
-    final qr='DP5~192.168.1.2~35000~$nonce~ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
+    final qr='DP6~example-test~$nonce~ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
     final t=LocalTicket.parse(qr)!;
     expect(t.matches([97,98,99]),isTrue);
     expect(t.matches([97,98,100]),isFalse);
-    expect(t.mark('sample'),'E9C41 C79EE');
+    expect(t.mark('sample'),'1C1B1 109C0');
     expect(t.mark('other'),isNot(t.mark('sample')));
     expect(LocalTicket.parse(qr.substring(4)),isNull);
     expect(LocalTicket.parse('$qr~extra'),isNull);
