@@ -1,6 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
-import 'package:dataplus_mobile/quota_lab.dart' show dialRelay;
+import 'package:dataplus_mobile/quota_lab.dart' show checkRelay, dialRelay, relayUrl;
 import 'dart:typed_data';
 import 'package:dataplus_mobile/quota_blocks.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -11,6 +11,59 @@ Uint8List packet(int i){
   return data;
 }
 void main(){
+  test('Inspect the URI passed by the actual WSS adapter without dialing a host',()async{
+    const host='test-one.trycloudflare.com';
+    Future<Uri> capture(String url)async{
+      final client=HttpClient()..findProxy=(_)=>'DIRECT';
+      Uri? seen;
+      client.connectionFactory=(uri,proxy,port){
+        seen=uri;
+        throw StateError('Captured locally');
+      };
+      try{
+        await expectLater(Future.sync(()=>WebSocket.connect(url,customClient:client)),throwsA(anything));
+        return seen!;
+      } finally {client.close(force:true);}
+    }
+    final old=await capture('wss://$host/mobile');
+    expect(old.port,0);
+    expect(()=>checkRelay(host,old,null,null),throwsStateError);
+    final fixed=await capture(relayUrl(host));
+    expect(fixed.port,443);
+    checkRelay(host,fixed,null,null);
+  });
+
+  test('The explicit WSS URL reaches READY over a loopback-only TLS WebSocket',()async{
+    const host='test-one.trycloudflare.com';
+    final tmp=await Directory.systemTemp.createTemp('dp-mobile-tls-');
+    addTearDown(()=>tmp.delete(recursive:true));
+    final crt='${tmp.path}/local.crt';
+    final key='${tmp.path}/local.key';
+    final result=await Process.run('openssl',['req','-new','-x509','-nodes','-days','1',
+      '-newkey','rsa:2048','-subj','/CN=localhost','-addext','subjectAltName=IP:127.0.0.1,DNS:localhost',
+      '-keyout',key,'-out',crt]);
+    expect(result.exitCode,0);
+    final ctx=SecurityContext()..useCertificateChain(crt)..usePrivateKey(key);
+    final server=await HttpServer.bindSecure(InternetAddress.loopbackIPv4,0,ctx);
+    addTearDown(()=>server.close(force:true));
+    server.listen((req) async {
+      expect(req.uri.path,'/mobile');
+      expect(req.headers.value('origin'),isNull);
+      final peer=await WebSocketTransformer.upgrade(req);
+      peer.listen((msg){if(msg=='DP6 fake'){peer.add('READY');peer.close();}});
+    });
+    final trust=SecurityContext(withTrustedRoots:false)..setTrustedCertificates(crt);
+    final client=HttpClient()..findProxy=(_)=>'DIRECT';
+    addTearDown(()=>client.close(force:true));
+    client.connectionFactory=(uri,proxy,port){
+      checkRelay(host,uri,proxy,port);
+      return SecureSocket.startConnect('127.0.0.1',server.port,context:trust);
+    };
+    final socket=await WebSocket.connect(relayUrl(host),customClient:client,
+      compression:CompressionOptions.compressionOff).timeout(const Duration(seconds:8));
+    socket.add('DP6 fake');
+    expect(await socket.single.timeout(const Duration(seconds:5)),'READY');
+  });
   test('Only TLS to the exact QR authority and WebSocket path is allowed',(){
     const host='test-one.trycloudflare.com';
     Future<ConnectionTask<SecureSocket>> dial(String url, [String? proxy]) =>

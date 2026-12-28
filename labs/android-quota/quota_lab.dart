@@ -13,15 +13,22 @@ const bridge = MethodChannel('dataplus/usb');
 const labPackage = 'com.dataplus.dataplus_mobile.quotamobile6';
 const host = '10.78.0.1';
 
-// A custom HttpClient factory replaces Dart's default TLS dialer.
-Future<ConnectionTask<SecureSocket>> dialRelay(
-  String domain, Uri uri, String? proxyHost, int? proxyPort,
-) {
+// Supply the port explicitly. The WebSocket adapter may pass an implicit
+// WSS port through to a custom HttpClient factory as HTTPS port zero.
+String relayUrl(String domain) => 'wss://$domain:443/mobile';
+
+void checkRelay(String domain, Uri uri, String? proxyHost, int? proxyPort) {
   if (uri.scheme!='https' || uri.host!=domain || uri.port!=443 ||
       uri.userInfo.isNotEmpty || uri.path!='/mobile' || uri.query.isNotEmpty ||
       uri.fragment.isNotEmpty || proxyHost!=null || proxyPort!=null) {
     throw StateError('Unexpected relay');
   }
+}
+
+Future<ConnectionTask<SecureSocket>> dialRelay(
+  String domain, Uri uri, String? proxyHost, int? proxyPort,
+) {
+  checkRelay(domain,uri,proxyHost,proxyPort);
   return SecureSocket.startConnect(domain,443);
 }
 
@@ -47,7 +54,7 @@ class MobileLink {
     ServerSocket? listener;
     RawDatagramSocket? packets;
     try{
-      ws=await WebSocket.connect('wss://${ticket.domain}/mobile',customClient:client,
+      ws=await WebSocket.connect(relayUrl(ticket.domain),customClient:client,
         compression:CompressionOptions.compressionOff).timeout(const Duration(seconds:20));
       ws.pingInterval=const Duration(seconds:18);
       listener=await ServerSocket.bind(InternetAddress.loopbackIPv4,0);
@@ -133,7 +140,7 @@ class UsbTest extends StatefulWidget {
 }
 
 class _UsbTestState extends State<UsbTest> {
-  String heading='Essai mobile · v6.1';
+  String heading='Essai mobile · v6.2';
   String info='Coupe le Wi-Fi, active les données mobiles et débranche le câble. '
     'Attends que le grand QR apparaisse sur le PC avant de lancer la caméra. Compare les repères avant d’accepter. '
     'Le test passe par Cloudflare qui voit les adresses IP et le volume. Prévois 1 Mo utile plus les échanges techniques sur ton forfait. '
@@ -211,6 +218,12 @@ class _UsbTestState extends State<UsbTest> {
         late final MobileLink current;
         try {
           current=await MobileLink.open(ticket,round);
+        } on WebSocketException {
+          failure='WEBSOCKET';
+          rethrow;
+        } on StateError catch(e) {
+          failure=e.message=='Unexpected relay'?'DESTINATION':'ACCUEIL';
+          rethrow;
         } on HandshakeException {
           failure='TLS';
           rethrow;
