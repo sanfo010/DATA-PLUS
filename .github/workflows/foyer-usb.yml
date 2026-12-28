@@ -1,0 +1,32 @@
+name: DataPlus Android foyer USB 11.3
+on:
+  push:
+    branches: [lab/android-quota-usb]
+    paths:
+      - ".github/workflows/foyer-usb.yml"
+      - "labs/android-foyer/**"
+permissions:
+  contents: read
+jobs:
+  pilot:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Verify pairing interoperability, build, sign and inspect the USB pilot
+        run: bash labs/android-foyer/build.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: dataplus-foyer-113
+          path: |
+            ${{ runner.temp }}/foyer-output/foyer.apk
+            ${{ runner.temp }}/foyer-output/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3
