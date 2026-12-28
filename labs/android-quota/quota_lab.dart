@@ -13,6 +13,18 @@ const bridge = MethodChannel('dataplus/usb');
 const labPackage = 'com.dataplus.dataplus_mobile.quotamobile6';
 const host = '10.78.0.1';
 
+// A custom HttpClient factory replaces Dart's default TLS dialer.
+Future<ConnectionTask<SecureSocket>> dialRelay(
+  String domain, Uri uri, String? proxyHost, int? proxyPort,
+) {
+  if (uri.scheme!='https' || uri.host!=domain || uri.port!=443 ||
+      uri.userInfo.isNotEmpty || uri.path!='/mobile' || uri.query.isNotEmpty ||
+      uri.fragment.isNotEmpty || proxyHost!=null || proxyPort!=null) {
+    throw StateError('Unexpected relay');
+  }
+  return SecureSocket.startConnect(domain,443);
+}
+
 // A private TLS stream and WireGuard packets share the temporary transport.
 // Only the QR-selected server can authenticate the inner TLS connection.
 class MobileLink {
@@ -30,12 +42,7 @@ class MobileLink {
   static Future<MobileLink> open(LocalTicket ticket,int round) async {
     final client=HttpClient()..connectionTimeout=const Duration(seconds:12);
     client.findProxy=(_)=>'DIRECT';
-    client.connectionFactory=(uri,proxyHost,proxyPort) {
-      if(uri.host!=ticket.domain || uri.port!=443 || proxyHost!=null){
-        throw StateError('Unexpected origin');
-      }
-      return Socket.startConnect(uri.host,uri.port);
-    };
+    client.connectionFactory=(uri,host,port)=>dialRelay(ticket.domain,uri,host,port);
     WebSocket? ws;
     ServerSocket? listener;
     RawDatagramSocket? packets;
@@ -126,9 +133,9 @@ class UsbTest extends StatefulWidget {
 }
 
 class _UsbTestState extends State<UsbTest> {
-  String heading='Essai mobile · v6';
+  String heading='Essai mobile · v6.1';
   String info='Coupe le Wi-Fi, active les données mobiles et débranche le câble. '
-    'Avec autorisation, scanne le QR du PC. Compare les repères avant d’accepter. '
+    'Attends que le grand QR apparaisse sur le PC avant de lancer la caméra. Compare les repères avant d’accepter. '
     'Le test passe par Cloudflare qui voit les adresses IP et le volume. Prévois 1 Mo utile plus les échanges techniques sur ton forfait. '
     'Seule cette application utilise le VPN vers 10.78.0.1. Aucun accès Internet dans le VPN. La caméra ne conserve pas de photo.';
   WireGuardKeyPair? identity;
@@ -201,7 +208,22 @@ class _UsbTestState extends State<UsbTest> {
         if(round>0)await Future<void>.delayed(const Duration(milliseconds:1200));
         if(await bridge.invokeMethod<bool>('mobile')!=true)throw StateError('Network changed');
         stage='relais temporaire';
-        final current=await MobileLink.open(ticket,round);
+        late final MobileLink current;
+        try {
+          current=await MobileLink.open(ticket,round);
+        } on HandshakeException {
+          failure='TLS';
+          rethrow;
+        } on SocketException {
+          failure='RESEAU';
+          rethrow;
+        } on TimeoutException {
+          failure='DELAI';
+          rethrow;
+        } catch (_) {
+          failure='RELAIS';
+          rethrow;
+        }
         link=current;
         stage='certificat du PC';
         final tcp=await SecureSocket.connect(InternetAddress.loopbackIPv4,current.port,

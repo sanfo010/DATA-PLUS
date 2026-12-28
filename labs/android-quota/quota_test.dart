@@ -1,4 +1,6 @@
 import 'dart:convert';
+import 'dart:io';
+import 'package:dataplus_mobile/quota_lab.dart' show dialRelay;
 import 'dart:typed_data';
 import 'package:dataplus_mobile/quota_blocks.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,6 +11,17 @@ Uint8List packet(int i){
   return data;
 }
 void main(){
+  test('Only TLS to the exact QR authority and WebSocket path is allowed',(){
+    const host='test-one.trycloudflare.com';
+    Future<ConnectionTask<SecureSocket>> dial(String url, [String? proxy]) =>
+        dialRelay(host,Uri.parse(url),proxy,null);
+    for (final url in ['http://$host:443/mobile','https://$host:8443/mobile',
+      'https://other.trycloudflare.com/mobile','https://$host/mobile?x',
+      'https://$host/other','https://user@$host/mobile']) {
+      expect(()=>dial(url),throwsStateError);
+    }
+    expect(()=>dial('https://$host/mobile','localhost'),throwsStateError);
+  });
   test('Public transport is bound to a single temporary host and separate passes',(){
     final token=List.filled(32,'b').join();
     final pin=List.filled(64,'a').join();
