@@ -1,4 +1,6 @@
 import 'dart:typed_data';
+import 'dart:convert';
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:cryptography/cryptography.dart' show Sha256;
 
 /// One request covers at most eight blocks. Block 999 is always sent alone.
@@ -42,9 +44,14 @@ class LocalTicket {
   final String token;
   final String pin;
   LocalTicket._(this.ip,this.port,this.token,this.pin);
+  bool matches(List<int> der) => sha256.convert(der).toString()==pin;
+  String mark(String key) {
+    final digest=sha256.convert(utf8.encode('DP4|$token|$key')).toString().toUpperCase();
+    return '${digest.substring(0,5)} ${digest.substring(5,10)}';
+  }
   static LocalTicket? parse(String? raw) {
-    if(raw==null || raw.length>2200) return null;
-    final parts=raw.split('~');
+    if(raw==null || raw.length>136 || !raw.startsWith('DP4~')) return null;
+    final parts=raw.substring(4).split('~');
     if(parts.length!=4) return null;
     final fields=parts.first.split('.');
     if(fields.length!=4) return null;
@@ -59,7 +66,7 @@ class LocalTicket {
     if(!private || (values[0]==10 && values[1]==78 && values[2]==0) ||
        port==null || port<1024 || port>65535 || port.toString()!=parts[1] ||
        !RegExp(r'^[a-f0-9]{32}$').hasMatch(parts[2]) ||
-       !RegExp(r'^[A-Za-z0-9_-]{256,2000}$').hasMatch(parts[3])) return null;
+       !RegExp(r'^[a-f0-9]{64}$').hasMatch(parts[3])) return null;
     return LocalTicket._(parts[0],port,parts[2],parts[3]);
   }
 }

@@ -30,13 +30,14 @@ class UsbTest extends StatefulWidget {
 }
 
 class _UsbTestState extends State<UsbTest> {
-  String heading = 'Test Wi-Fi · v3';
-  String info = 'Débranche le câble. Reste sur le même Wi-Fi privé que le PC, puis lance le test de 1 Mo fictif. '
+  String heading = 'Lier ce téléphone · v4';
+  String info = 'Sur le même Wi-Fi privé, scanne le QR de ton PC. La caméra lit le code sur ce téléphone sans enregistrer de photo. Compare les repères avant d’autoriser le test de 1 Mo fictif. '
       'Seule cette application utilisera le VPN de test vers 10.78.0.1. '
       'Aucun accès Internet par le tunnel. Utilise ce téléphone avec l’accord de son propriétaire.';
   bool busy = false;
   bool finished = false;
   bool passed = false;
+  bool removedForRetry = false;
   void show(String title, String text) {
     if (mounted) setState(() {heading = title; info = text;});
   }
@@ -46,14 +47,14 @@ class _UsbTestState extends State<UsbTest> {
     setState(() {busy = true;});
     final wg = WireGuardFlutter.instance;
     final store = WireGuardIdentityStore();
-    const user = 'usb-only';
+    const user = 'wifi-qr-only';
     const device = 'local-probe';
     Socket? control;
     RawDatagramSocket? probe;
     var stage = 'préparation Wi-Fi';
     var requested = false;
     var mayHaveWritten = false;
-    var missingTicket = false;
+
     var stopped = true;
     var removed = true;
     var waitForWifi=false;
@@ -61,17 +62,20 @@ class _UsbTestState extends State<UsbTest> {
     var verifiedBlocks=0;
     var failure='PREPARATION';
     try {
-      final ticket=LocalTicket.parse(await bridge.invokeMethod<String>('nonce'));
-      if(ticket==null){
-        missingTicket=true;
-        throw StateError('Missing ticket');
-      }
       if(await bridge.invokeMethod<bool>('wifi')!=true){
         waitForWifi=true;
         if(mounted){
           setState(() {busy=false;});
           show('Vérifie le Wi-Fi', 'Débranche le câble USB, désactive tout autre VPN et vérifie ton Wi-Fi privé. Attends deux secondes puis touche de nouveau le bouton.');
         }
+        return;
+      }
+      stage='lecture du QR';
+      final ticket=LocalTicket.parse(await bridge.invokeMethod<String>('scan'));
+      if(ticket==null || await bridge.invokeMethod<bool>('local',ticket.ip)!=true ||
+          await bridge.invokeMethod<bool>('wifi')!=true) {
+        waitForWifi=true;
+        show('Scan à reprendre','Vérifie la permission caméra, le QR de ton PC et le Wi-Fi privé. Aucun VPN ouvert.');
         return;
       }
       final nonce=ticket.token;
@@ -93,7 +97,7 @@ class _UsbTestState extends State<UsbTest> {
       stage='liaison Wi-Fi avec le PC';
       failure='WIFI';
       show('Connexion Wi-Fi','Vérification de la passerelle locale…');
-      bool matches(X509Certificate cert) => base64Url.encode(cert.der).replaceAll('=', '')==ticket.pin;
+      bool matches(X509Certificate cert) => ticket.matches(cert.der);
       final tcp=await SecureSocket.connect(InternetAddress(ticket.ip),ticket.port,
           timeout:const Duration(seconds:12),
           context:SecurityContext(withTrustedRoots:false),
@@ -127,7 +131,10 @@ class _UsbTestState extends State<UsbTest> {
         }
       }, onError: (_) => end(), onDone: end);
       tcp.writeln('HELLO $nonce ${saved.publicKey}');
-      final pub = await server.future.timeout(const Duration(seconds: 5));
+      stage='autorisation du propriétaire';
+      failure='APPROBATION';
+      show(ticket.mark(saved.publicKey),'Compare ce repère avec le PC. Autorise uniquement si les deux sont identiques. En cas de différence, refuse sur le PC.');
+      final pub = await server.future.timeout(const Duration(seconds: 75));
       if (!RegExp(r'^[A-Za-z0-9+/]{43}=$').hasMatch(pub) || base64Encode(base64Decode(pub)) != pub) {
         throw StateError('Gateway unavailable');
       }
@@ -239,7 +246,7 @@ PersistentKeepalive = 0
       }
       stats = '1 000 000 octets utiles reçus et vérifiés dans WireGuard. Aucune réponse après la coupure.';
     } catch (_) {
-      // Never print raw VPN errors, configuration, keys or the USB ticket.
+      // Never print raw VPN errors, configuration, keys or the QR invitation.
     } finally {
       probe?.close();
       if (requested) {
@@ -257,6 +264,7 @@ PersistentKeepalive = 0
           removed = await store.read(user, device) == null;
         } catch (_) {removed = false;}
       }
+      removedForRetry=stopped&&removed;
       passed = stats.isNotEmpty && stopped && removed;
       try {
         if(!stopped || !removed) failure='NETTOYAGE';
@@ -268,13 +276,11 @@ PersistentKeepalive = 0
       finished = !waitForWifi;
       busy = false;
       if (waitForWifi) {
-        // No key or socket has been created yet.
+        if(mounted) setState(() {});
       } else if (!stopped) {
         show('Arrêt à vérifier', 'Ouvre les réglages VPN Android et déconnecte uniquement DataPlus Quota si nécessaire.');
       } else if (!removed) {
         show('Nettoyage incomplet', 'Étape – $stage. La suppression de la clé de test locale reste à vérifier.');
-      } else if (missingTicket) {
-        show('Relance depuis le PC', 'Ferme cette application et utilise le lanceur Wi-Fi sur le PC. Aucune clé créée pendant cet essai.');
       } else if (passed) {
         show('Test réussi', '$stats VPN arrêté et clé de test supprimée.');
       } else {
@@ -290,7 +296,7 @@ PersistentKeepalive = 0
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         const Text('DataPlus   /   Quota Wi-Fi', style: TextStyle(color: Color(0xff135f73),fontWeight: FontWeight.bold)),
         const SizedBox(height: 30),
-        Icon(busy ? Icons.sync : (passed ? Icons.check_circle_outline : Icons.usb_rounded),
+        Icon(busy ? Icons.sync : (passed ? Icons.check_circle_outline : Icons.qr_code_scanner),
           size: 48, color: const Color(0xff135f73)),
         const SizedBox(height: 18),
         Text(heading, style: const TextStyle(fontSize: 30,fontWeight: FontWeight.bold)),
@@ -298,7 +304,8 @@ PersistentKeepalive = 0
         Text(info, style: const TextStyle(fontSize: 17,height: 1.45)),
         const SizedBox(height: 28),
         if (busy) const LinearProgressIndicator(),
-        if (!busy && !finished) FilledButton(onPressed: run, child: const Text('Câble débranché · Tester le Wi-Fi')),
+        if (finished && !passed && removedForRetry) FilledButton(onPressed: () {finished=false;run();}, child: const Text('Scanner un nouveau QR')),
+        if (!busy && !finished) FilledButton(onPressed: run, child: const Text('Scanner le QR du PC')),
       ]),
     ))),
   );

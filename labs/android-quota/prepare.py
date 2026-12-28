@@ -22,6 +22,7 @@ def replace(file, before, after):
 manifest = src / "AndroidManifest.xml"
 replace(manifest, '<application', '''<uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.CAMERA"/>
     <application''')
 replace(manifest, 'android:label="dataplus_mobile"', 'android:label="DataPlus Quota"')
 replace(src.parent.parent / "build.gradle.kts", 'applicationId = "com.dataplus.dataplus_mobile"',
@@ -29,3 +30,13 @@ replace(src.parent.parent / "build.gradle.kts", 'applicationId = "com.dataplus.d
 
 shutil.copyfile("labs/android-quota/quota_blocks.dart", out/"lib/quota_blocks.dart")
 shutil.copyfile("labs/android-quota/quota_test.dart", out/"test/quota_test.dart")
+
+# Only the isolated CI copy receives a local QR scanner. Keep all Dart versions pinned.
+replace(out/"pubspec.yaml", "  cryptography: ^2.9.0", "  crypto: 3.0.8\n  cryptography: ^2.9.0")
+replace(out/"pubspec.lock", "  crypto:\n    dependency: transitive", '  crypto:\n    dependency: "direct main"')
+with (src.parent.parent/"build.gradle.kts").open("a") as f:
+    f.write('\ndependencies { implementation("com.journeyapps:zxing-android-embedded:4.3.0") }\n')
+replace(manifest, "</application>", '''<activity android:name="com.journeyapps.barcodescanner.CaptureActivity"
+        android:exported="false" android:screenOrientation="portrait"
+        xmlns:tools="http://schemas.android.com/tools" tools:replace="android:screenOrientation"/>
+    </application>''')

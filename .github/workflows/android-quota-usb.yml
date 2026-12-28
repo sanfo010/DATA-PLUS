@@ -1,4 +1,4 @@
-name: DataPlus Android Wi-Fi quota lab
+name: DataPlus Android local QR quota lab
 on:
   push:
     branches: [lab/android-quota-usb]
@@ -47,6 +47,8 @@ jobs:
           "$tools/aapt" dump xmltree app-release.apk AndroidManifest.xml > "$RUNNER_TEMP/manifest"
           grep -F 'android.permission.BIND_VPN_SERVICE' "$RUNNER_TEMP/manifest"
           grep -F 'android.permission.INTERNET' "$RUNNER_TEMP/manifest"
+          grep -F 'android.permission.CAMERA' "$RUNNER_TEMP/manifest"
+          grep -F 'com.journeyapps.barcodescanner.CaptureActivity' "$RUNNER_TEMP/manifest"
           sha256sum app-release.apk | tee SHA256SUMS
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
