@@ -93,12 +93,12 @@ class Networks:
         for name,addr in [('a','10.78.0.10'),('b','10.78.0.11')]:
             wg('set','wgdp115','peer',self.keys[name],'allowed-ips',addr+'/32')
         need(set(wg('show','wgdp115','peers').split())=={self.keys['a'],self.keys['b']})
-    def udp(self,name,addr):
+    def udp(self,name,addr,port=41207):
         self.select(name)
         s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
         self.sockets.append(s)
         s.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,b'wgdp115\x00')
-        s.bind((addr,41207))
+        s.bind((addr,port))
         s.settimeout(4)
         return s
     def counters(self,name):
@@ -552,6 +552,120 @@ table ip dp118 {
         finally:
             super().close()
 
+class Automatic(Relayed):
+    """Network fixture and bounded commands. Only the Node selector chooses paths."""
+    def rules(self):
+        super().rules()
+        phase('AUTO RULES')
+        self.apply("""
+add counter ip dp118 direct_ok
+add counter ip dp118 direct_lost
+add chain ip dp118 pre120 { type nat hook prerouting priority dstnat; policy accept; }
+add chain ip dp118 gate120 { type filter hook forward priority -10; policy accept; }
+add rule ip dp118 pre120 iifname "toa" ip daddr 192.0.2.18 udp dport 41818 dnat to 10.118.0.2:51821
+add rule ip dp118 transit iifname "toa" oifname "tog" ct status dnat ip daddr 10.118.0.2 udp dport 51821 counter name direct_ok accept
+add rule ip dp118 transit iifname "tog" oifname "toa" ct state established ct status dnat ip saddr 10.118.0.2 udp sport 51821 accept
+""")
+
+    @staticmethod
+    def exchange(src,dst,timeout):
+        # Separate control sockets, bound to the tunnel. Never count probes as data.
+        challenge=os.urandom(24)
+        need(src.sendto(challenge,dst.getsockname())==len(challenge))
+        if not select.select([dst],[],[],timeout)[0]:
+            return False
+        data,sender=dst.recvfrom(128)
+        need(sender==src.getsockname() and data==challenge)
+        need(dst.sendto(data,sender)==len(data))
+        if not select.select([src],[],[],timeout)[0]:
+            return False
+        data,sender=src.recvfrom(128)
+        need(sender==dst.getsockname() and data==challenge)
+        return True
+
+    def change(self,p):
+        phase('AUTO CHANGE '+p.upper())
+        need(p not in self.changed and self.misses[p]==3)
+        self.select('g')
+        need(self.keys[p] in wg('show','wgdp115','peers').split())
+        self.select(p)
+        key,stamp=wg('show','wgdp115','latest-handshakes').split()
+        need(key==self.keys['g'])
+        if stamp=='0':
+            # No session was established on this leg. Drop queued health probes.
+            wg('set','wgdp115','peer',key,'remove')
+            wg('set','wgdp115','peer',key,'allowed-ips','10.78.0.1/32',
+               'endpoint',self.home_endpoint(p))
+        else:
+            # Retain the live tunnel, device key and quota reservation.
+            wg('set','wgdp115','peer',key,'endpoint',self.home_endpoint(p))
+        self.select('g')
+        wg('set','wgdp115','peer',self.keys[p],'endpoint',self.home_endpoint(p))
+        phase('AUTO OUTBOUND '+p.upper())
+        need(self.exchange(self.hub,self.health[p],3))
+        self.changed.add(p)
+        self.misses[p]=0
+
+    def commands(self,until):
+        for _ in range(24):
+            line=sys.stdin.buffer.readline(32)
+            if line==until:
+                return
+            need(line in (b'CHECK A\n',b'CHECK B\n',b'SWITCH A\n',b'SWITCH B\n'))
+            p=chr(line[-2]).lower()
+            if line.startswith(b'CHECK'):
+                phase('AUTO CHECK '+p.upper())
+                ok=self.exchange(self.health[p],self.hub,.5)
+                self.misses[p]=0 if ok else self.misses[p]+1
+                reply('LIVE' if ok else 'TIMEOUT',p.upper())
+            else:
+                self.change(p)
+                reply('CHANGED',p.upper())
+        raise RuntimeError('control')
+
+    def first_transfer(self,t):
+        self.launch()
+        phase('AUTO START')
+        self.changed=set()
+        self.misses={'a':0,'b':0}
+        self.hub=self.udp('g',self.links['g'][2],41209)
+        self.health={p:self.udp(p,self.links[p][2],41209) for p in ('a','b')}
+        reply('PATHS')
+        self.commands(b'FIRST\n')
+        phase('AUTO MIXED')
+        need(self.changed=={'b'} and self.packets('blocked_b')>0)
+        need(self.packets('direct_ok')>0 and self.packets('dp_source')>=1)
+        t.batch(100,50)
+        stats=self.rpc(b'STATS')
+        need(stats[0]==[0,0,0,0] and min(stats[1][:2])>=50)
+        self.select('g')
+        endpoints=dict(row.split() for row in wg('show','wgdp115','endpoints').splitlines())
+        need(endpoints=={self.keys['a']:self.links['a'][0]+':51821',self.keys['b']:self.home_endpoint('b')})
+        self.select('a')
+        stamp=wg('show','wgdp115','latest-handshakes').split()[1]
+        need(stamp!='0')
+        phase('AUTO INTERRUPT')
+        # Block the existing direct path without interrupting the relay.
+        self.apply("""
+add rule ip dp118 gate120 iifname "toa" oifname "tog" counter name direct_lost drop
+add rule ip dp118 gate120 iifname "tog" oifname "toa" drop
+""")
+        reply('PARTIAL',t.received['a'],t.received['b'])
+        self.commands(b'FINISH\n')
+        phase('AUTO VERIFY')
+        need(self.packets('direct_lost')>=3 and self.changed=={'a','b'})
+        need(self.packets('dp_source')>=2)
+        self.select('a')
+        need(wg('show','wgdp115','latest-handshakes').split()[1]==stamp)
+        self.select('g')
+        endpoints=dict(row.split() for row in wg('show','wgdp115','endpoints').splitlines())
+        need(endpoints=={self.keys[p]:self.home_endpoint(p) for p in ('a','b')})
+        t.batch(500,50)
+        final=self.rpc(b'STATS')
+        need(min(final[0][:2])>=500 and min(final[1][:2])>=100)
+        need(all(row[2:]==[0,0] for row in final))
+        self.inventory()
+
 def expect(command):
     need(sys.stdin.buffer.readline(96)==command.encode('ascii')+b'\n')
 
@@ -687,7 +801,7 @@ def main():
     os.umask(0o077)
     signal.alarm(100)
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
-    modes={():Networks,('--routed',):Routed,('--nat',):HomeNat,('--relay',):Relayed}
+    modes={():Networks,('--routed',):Routed,('--nat',):HomeNat,('--relay',):Relayed,('--auto',):Automatic}
     net=modes[tuple(sys.argv[1:])]()
     try:
         net.setup()

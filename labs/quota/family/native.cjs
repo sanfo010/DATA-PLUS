@@ -1,5 +1,6 @@
 'use strict'
 // Keep the quota store and the session credentials in the unprivileged process.
+const {selector}=require('./selection.cjs')
 const {open}=require('./foyer.cjs')
 const {interruptedWithdrawal}=require('./pannes.cjs')
 const {spawn}=require('node:child_process')
@@ -14,6 +15,7 @@ function refused(f){
 }
 let step='START'
 function label(route){
+  if(route==='auto')return 'DP120'
   if(route==='relay')return 'DP119'
   if(route==='nat')return 'DP118'
   return route?'DP117':'DP116'
@@ -42,7 +44,41 @@ async function exercise(file,send,read,routed=false){
     db.reserve(A,a.session,startA,600000)
     db.reserve(B,b.session,startB,100000)
     step='FIRST_TRANSFERS'
-    if(routed){
+    if(routed==='auto'){
+      step='AUTO'
+      await expect('START','PATHS')
+      const pathFor=(name,device,session,request)=>selector({
+        authorize:()=>db.requireBooking(device,session,request),
+        async probe(){
+          send('CHECK '+name)
+          const result=await read()
+          if(result==='LIVE '+name)return true
+          if(result==='TIMEOUT '+name)return false
+          throw Error('Invalid probe response')
+        },
+        async activateRelay(){
+          await expect('SWITCH '+name,'CHANGED '+name)
+          return true
+        }
+      })
+      const pathA=pathFor('A',A,a.session,startA)
+      const pathB=pathFor('B',B,b.session,startB)
+      const initial=[await pathA(),await pathB()]
+      check(initial[0]==='direct'&&initial[1]==='relay')
+      await expect('FIRST','PARTIAL 100000 50000')
+      pass('A direct 100000, B automatic relay 50000, distinct endpoints verified')
+      step='FAILOVER'
+      const next=[await pathA(),await pathB()]
+      check(next.every(x=>x==='relay'))
+      for(const [device,session,request,held] of [[A,a.session,startA,600000],[B,b.session,startB,100000]]){
+        db.requireBooking(device,session,request)
+        const row=db.current(device)
+        check(row.used===0&&row.held===held&&row.available===row.quota-held)
+        refused(()=>db.reserve(device,session,id(),1))
+      }
+      await expect('FINISH','BOTH 600000 100000')
+      pass('A switched after three misses, same handshake, B retained relay, original reservations intact')
+    }else if(routed){
       step='TRANSIT'
       if(routed==='nat'||routed==='relay'){
         step='CLOSED'
@@ -73,6 +109,7 @@ async function exercise(file,send,read,routed=false){
     check(db.confirm(A,a.session,startA,600000).available===600000)
     check(db.confirm(B,b.session,startB,100000).available===700000)
     refused(()=>db.confirm(B,b.session,startB,100000))
+    refused(()=>db.confirm(A,a.session,startA,600000))
     refused(()=>db.reserve(B,a.session,id(),1000))
     pass('both tunnels active, verified payload A=600000 B=100000, duplicate and crossed session refused')
     step='HALF'
@@ -138,7 +175,7 @@ async function run(routed){
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dp116-'))
   let child,exit
   try{
-    child=spawn('sudo',['-n','--','/usr/bin/python3','-I','-B','-S','-u',path.join(__dirname,'wire.py'),...(routed==='relay'?['--relay']:routed==='nat'?['--nat']:routed?['--routed']:[])],{
+    child=spawn('sudo',['-n','--','/usr/bin/python3','-I','-B','-S','-u',path.join(__dirname,'wire.py'),...(routed==='auto'?['--auto']:routed==='relay'?['--relay']:routed==='nat'?['--nat']:routed?['--routed']:[])],{
       stdio:['pipe','pipe','ignore'],timeout:110000,shell:false})
     exit=new Promise(resolve=>{
       child.once('error',()=>resolve(false))
@@ -165,12 +202,13 @@ async function run(routed){
     fs.rmSync(dir,{recursive:true,force:true})
     check(!fs.existsSync(dir))
   }
+  if(routed==='auto')console.log('PASS DP120 relay stopped, temporary rules removed and forwarding disabled')
   if(routed==='relay')console.log('PASS DP119 relay stopped, isolated NAT table removed and forwarding disabled')
   if(routed==='nat')console.log('PASS DP118 mapping removed and router forwarding disabled')
   console.log('PASS '+mode+' two peers removed, interfaces closed and temporary ledger removed')
 }
 async function main(){
-  for(const route of [false,true,'nat','relay']){
+  for(const route of [false,true,'nat','relay','auto']){
     try{await run(route)}catch{
       console.error('FAIL '+label(route)+' '+step)
       process.exitCode=1

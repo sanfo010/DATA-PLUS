@@ -200,4 +200,49 @@ if(process.argv[2]==='worker'){
       assert.deepEqual(db.pending(),[])
     }finally{next.close()}
   })
+  const {selector}=require('./selection.cjs')
+  test('La voie directe reste prioritaire après deux sondes perdues',async()=>{
+    let calls=0
+    const ensure=selector({authorize(){},probe:()=>++calls===3,activateRelay:()=>assert.fail()})
+    assert.equal(await ensure(),'direct')
+    assert.equal(calls,3)
+  })
+  test('Deux vérifications concurrentes, une bascule, puis nouvelle sonde du relais',async()=>{
+    let probes=0,switches=0
+    const ensure=selector({authorize(){},probe:()=>++probes>3,activateRelay:()=>++switches===1})
+    assert.deepEqual(await Promise.all([ensure(),ensure()]),['relay','relay'])
+    assert.equal(await ensure(),'relay')
+    assert.equal(probes,5)
+    assert.equal(switches,1)
+  })
+  test('Relais muet, réponse ambiguë et bascule non confirmée',async()=>{
+    let probes=0
+    const down=selector({authorize(){},probe(){probes++;return false},activateRelay:()=>true})
+    await assert.rejects(down(),/UNREACHABLE/)
+    assert.equal(probes,6)
+    const ambiguous=selector({authorize(){},probe:()=>null,activateRelay:()=>assert.fail()})
+    await assert.rejects(ambiguous(),/INVALID PROBE/)
+    const lost=selector({authorize(){},probe:()=>false,activateRelay:()=>false})
+    await assert.rejects(lost(),/SWITCH UNVERIFIED/)
+    await assert.rejects(lost(),/PATH UNKNOWN/)
+  })
+  test('Une réservation terminée, croisée ou révoquée ne permet pas de changer de voie',async t=>{
+    const {db,a,b}=setup(t)
+    db.reserve(A,a.session,req(1),1000)
+    db.reserve(B,b.session,req(2),1000)
+    assert.throws(()=>db.requireBooking(A,b.session,req(1)),/REFUS/)
+    assert.throws(()=>db.requireBooking(A,a.session,req(2)),/REFUS/)
+    db.confirm(B,b.session,req(2),1000)
+    assert.throws(()=>db.requireBooking(B,b.session,req(2)),/REFUS/)
+    let attempts=0
+    const ensure=selector({
+      authorize:()=>db.requireBooking(A,a.session,req(1)),
+      probe(){if(++attempts===3)db.revoke(A);return false},
+      activateRelay:()=>assert.fail()
+    })
+    await assert.rejects(ensure(),/REFUS/)
+    assert.equal(attempts,3)
+    assert.equal(db.current(A).held,1000)
+    assert.equal(db.current(A).used,0)
+  })
 }

@@ -103,6 +103,11 @@ function open(file,home,{create=false,gateway=null}={}){
       return current(d)
     })
   }
+  function requireBooking(d,session,request){
+    check(one(`SELECT 1 FROM booking b JOIN device d USING(device)
+      WHERE d.revoked=0 AND d.session=b.session AND b.device=? AND b.session=?
+      AND b.request=? AND b.confirmed=0`,id(d),secret(session),id(request)))
+  }
   function confirm(d,session,request,size){
     amount(size)
     return transaction(()=>{
@@ -163,6 +168,6 @@ function open(file,home,{create=false,gateway=null}={}){
       return removal(d)
     })
   }
-  return {approve,connect,reserve,confirm,revoke,current,withdraw,pending,removal,close:()=>db.close()}
+  return {approve,connect,reserve,confirm,requireBooking,revoke,current,withdraw,pending,removal,close:()=>db.close()}
 }
 module.exports={open}

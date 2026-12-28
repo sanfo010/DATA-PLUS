@@ -1,4 +1,4 @@
-# DataPlus 10.19 — Relais isolé pour deux clients WireGuard
+# DataPlus 10.20 — Choix automatique entre trajet direct et relais
 
 Ce laboratoire associe un registre SQLite temporaire aux mesures de deux clients WireGuard dans des espaces réseau anonymes. Il ne modifie ni les interfaces du foyer ni une base distante. Les adresses et les identités sont fictives. Aucune route par défaut n’est créée.
 
@@ -18,7 +18,7 @@ Le test complet de la branche inclut cette étape dans la commande existante
 bash labs/quota/check.sh --native
 ~~~
 
-## Quatre parcours obligatoires
+## Cinq parcours obligatoires
 
 La commande native exécute d’abord la 10.16 sur des liens directs. La 10.17 refait le parcours avec de nouvelles clés et un registre neuf. Quatre espaces réseau isolent les deux clients, la passerelle du foyer et un routeur sans clé WireGuard. Le routeur relie trois sous-réseaux de documentation distincts. Seul son espace réseau active le transfert IPv4 pendant l’essai. Chaque client dispose uniquement d’une route explicite vers le point de terminaison du foyer en plus de ses routes locales et du tunnel. Aucun lien ne mène au réseau de la machine hôte.
 
@@ -45,7 +45,15 @@ Après 100 000 octets utiles pour A et 50 000 pour B, le banc suspend le transfe
 
 Ce test utilise des adresses et des ports fixes dans des réseaux jetables. Le banc commande le passage au relais. Les clients sont joignables dans la simulation. Le relais ne gère ni authentification des utilisateurs, ni découverte de points de terminaison, ni changement d’adresse, ni limitation de débit. Il ne doit pas être exposé sur Internet. La traduction d’adresses côté opérateur, la sélection automatique du chemin et les réseaux mobiles réels restent à vérifier.
 
-## Résultats exigés pour les quatre parcours
+### 10.20 — Sélection automatique par réservation
+
+Le routeur laisse A joindre le foyer directement. B ne dispose d’aucune redirection. Le banc prépare les deux trajets possibles. Le composant de sélection ignore les règles du routeur. Il vérifie la réservation en cours et demande des sondes aller-retour à travers le tunnel sur des sockets distincts du transfert utile. Seules trois expirations consécutives déclenchent une bascule. Une réponse de contrôle inattendue, un droit perdu ou un changement de trajet non confirmé interrompent le transfert. Après une bascule, une nouvelle sonde doit réussir.
+
+Le test exige une première sélection directe pour A et une sélection du relais pour B. Après 100 000 octets utiles reçus par A et 50 000 par B, le routeur coupe uniquement le trajet direct de A. Le banc rappelle le même sélecteur pour chaque appareil. Il vérifie le changement des points de terminaison de A, la conservation de sa dernière négociation WireGuard, les compteurs du relais et les deux réservations d’origine. Les transferts se terminent avec les mêmes sessions et les confirmations en double doivent échouer.
+
+Les vérifications ont lieu à des points définis du transfert. Le test ne simule pas une perte au milieu d’un bloc de données. Les adresses des trajets sont connues à l’avance et le relais reste sélectionné après la bascule. La détection en continu, la découverte des adresses, le retour au direct et la traversée d’un réseau mobile réel restent hors de ce laboratoire.
+
+## Résultats exigés pour les cinq parcours
 
 1. Les deux appareils envoient des demandes simultanées. La passerelle vérifie les deux négociations et les octets transportés. Les clients vérifient chaque réponse avant la confirmation du débit.
 2. A reçoit 600 000 octets sur 1 200 000. B reçoit 100 000 octets et réserve 200 000 de plus. À mi-parcours de cette réservation, la passerelle retire les adresses autorisées de A et vérifie le blocage. SQLite invalide son accès et inscrit le retrait à terminer dans une même transaction.
