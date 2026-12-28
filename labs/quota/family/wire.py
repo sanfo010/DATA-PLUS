@@ -141,6 +141,130 @@ class Networks:
             os.close(fd)
         self.fds.clear()
 
+class Routed(Networks):
+    """Three disjoint /30 links. The router never owns a WireGuard key."""
+    # endpoint, next hop, tunnel address
+    links={
+        'g':('192.0.2.2','192.0.2.1','10.78.0.1'),
+        'a':('198.51.100.2','198.51.100.1','10.78.0.10'),
+        'b':('203.0.113.2','203.0.113.1','10.78.0.11'),
+    }
+
+    def inventory(self):
+        for name in ('g','a','b','r'):
+            self.select(name)
+            expected={'lo','tog','toa','tob'} if name=='r' else {'lo','wgdp115','uplink'}
+            need({i['ifname'] for i in json.loads(ip('-j','link','show'))}==expected)
+            for family in ('-4','-6'):
+                need(not ip(family,'route','show','default'))
+            if name=='r':
+                need(not wg('show','interfaces'))
+            else:
+                for target in (('a','b') if name=='g' else ('g',)):
+                    routes=json.loads(ip('-j','route','get',self.links[target][0]))
+                    need(len(routes)==1 and routes[0]['dev']=='uplink')
+                    need(routes[0]['gateway']==self.links[name][1])
+                    need('dev wgdp115' in ip('route','get',self.links[target][2]))
+
+    def forward(self,enabled):
+        # Write only inside our disposable router. No uplink to the host exists.
+        self.select('r')
+        need(os.stat('/proc/self/ns/net').st_ino!=self.original)
+        need({i['ifname'] for i in json.loads(ip('-j','link','show'))}=={'lo','tog','toa','tob'})
+        need(not ip('route','show','default'))
+        with open('/proc/sys/net/ipv4/ip_forward','w') as f:
+            f.write('1\n' if enabled else '0\n')
+        with open('/proc/sys/net/ipv4/ip_forward') as f:
+            need(int(f.read())==int(enabled))
+
+    def setup(self):
+        phase('ROUTED TOOLS')
+        need(os.geteuid()==0 and sys.version_info>=(3,12))
+        for tool in ('ip','wg','nsenter'):
+            need(shutil.which(tool,path=ENV['PATH']))
+        self.allocate('r')
+        fd=self.fds['r']
+        for name,(outer,hop,inner) in self.links.items():
+            phase('LINK '+name.upper())
+            self.allocate(name)
+            run('nsenter','--net=/proc/self/fd/'+str(fd),'--','ip','link','add','dev','to'+name,
+                'type','veth','peer','name','uplink','netns',str(os.getpid()),keep=(fd,))
+            ip('addr','add',outer+'/30','dev','uplink')
+            ip('link','set','uplink','up')
+            self.wireguard(name,inner+('/24' if name=='g' else '/32'))
+            for target in (('a','b') if name=='g' else ('g',)):
+                ip('route','add',self.links[target][0]+'/32','via',hop,'dev','uplink')
+            if name!='g':
+                wg('set','wgdp115','peer',self.keys['g'],'allowed-ips','10.78.0.1/32',
+                   'endpoint',self.links['g'][0]+':51821')
+                ip('route','add','10.78.0.1/32','dev','wgdp115','src',inner)
+            self.select('r')
+            ip('addr','add',hop+'/30','dev','to'+name)
+            ip('link','set','to'+name,'up')
+        phase('ROUTED INVENTORY')
+        need(len(set(self.keys.values()))==3)
+        self.inventory()
+        self.select('g')
+        need(not wg('show','wgdp115','peers'))
+        phase('ROUTER FORWARD')
+        self.forward(True)
+
+    def counts(self):
+        self.select('r')
+        result={}
+        for row in json.loads(ip('-j','-s','link','show')):
+            if row['ifname']!='lo':
+                stats=row.get('stats64') or row['stats']
+                result[row['ifname']]={k:stats[k]['bytes'] for k in ('rx','tx')}
+        return result
+
+    def first_transfer(self,t):
+        phase('ROUTED EXCHANGE')
+        start=self.counts()
+        t.batch(100,50)
+        need(t.received=={'a':100000,'b':50000})
+        self.select('g')
+        peers=dict(row.split() for row in wg('show','wgdp115','endpoints').splitlines())
+        need(peers=={self.keys[p]:self.links[p][0]+':51821' for p in ('a','b')})
+        need(self.counters('a')>=100000 and self.counters('b')>=50000)
+        # Temporarily discard the outer packets to the home at the router.
+        # A direct link or a hidden shortcut would make the silence check fail.
+        phase('ROUTED OUTAGE')
+        before=self.counts()
+        dest=self.links['g'][0]+'/32'
+        ip('route','add','blackhole',dest)
+        try:
+            for p in ('a','b'):
+                t.denied(p)
+            after=self.counts()
+            for port in ('toa','tob'):
+                need(after[port]['rx']>before[port]['rx'])
+            need(t.received=={'a':100000,'b':50000})
+        finally:
+            self.select('r')
+            ip('route','del','blackhole',dest)
+        reply('OUTAGE 100000 50000')
+        phase('ROUTED RESUME')
+        expect('RESUME')
+        t.batch(500,50)
+        end=self.counts()
+        for port,n in [('tog',700000),('toa',600000),('tob',100000)]:
+            direction='rx' if port=='tog' else 'tx'
+            need(end[port][direction]-start[port][direction]>=n)
+        self.inventory()
+
+    def close(self):
+        if 'r' in self.fds:
+            self.select('r')
+            devices={i['ifname'] for i in json.loads(ip('-j','link','show'))}
+            if devices=={'lo','tog','toa','tob'}:
+                self.forward(False)
+            for port in ('tog','toa','tob'):
+                if port in devices:
+                    ip('link','delete',port)
+            need([i['ifname'] for i in json.loads(ip('-j','link','show'))]==['lo'])
+        super().close()
+
 def expect(command):
     need(sys.stdin.buffer.readline(96)==command.encode('ascii')+b'\n')
 
@@ -192,7 +316,10 @@ def scenario(net):
     phase('BOTH')
     expect('START')
     net.allow()
-    t.batch(600,100)
+    if isinstance(net,Routed):
+        net.first_transfer(t)
+    else:
+        t.batch(600,100)
     need(net.counters('a')>=600000 and net.counters('b')>=100000)
     reply('BOTH',t.received['a'],t.received['b'])
     phase('B FIRST HALF')
@@ -273,7 +400,8 @@ def main():
     os.umask(0o077)
     signal.alarm(100)
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
-    net=Networks()
+    need(sys.argv[1:] in ([],['--routed']))
+    net=Routed() if sys.argv[1:] else Networks()
     try:
         net.setup()
         scenario(net)

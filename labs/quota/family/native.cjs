@@ -12,8 +12,10 @@ function refused(f){
   try{f()}catch(e){if(e.message==='REFUS')return;throw e}
   throw Error('Expected refusal')
 }
-let step='START'
-async function exercise(file,send,read){
+let step='START',mode='DP116'
+async function exercise(file,send,read,routed=false){
+  mode=routed?'DP117':'DP116'
+  const pass=message=>console.log('PASS '+mode+' '+message)
   const H=id(),A=id(),B=id()
   let db
   async function expect(command,answer){
@@ -35,12 +37,25 @@ async function exercise(file,send,read){
     db.reserve(A,a.session,startA,600000)
     db.reserve(B,b.session,startB,100000)
     step='FIRST_TRANSFERS'
-    await expect('START','BOTH 600000 100000')
+    if(routed){
+      step='TRANSIT'
+      await expect('START','OUTAGE 100000 50000')
+      // Acknowledgement is deliberately withheld until the whole transfer.
+      for(const [device,session,held] of [[A,a.session,600000],[B,b.session,100000]]){
+        const row=db.current(device)
+        check(row.used===0&&row.held===held&&row.available===row.quota-held)
+        refused(()=>db.reserve(device,session,id(),1))
+      }
+      pass('router interrupted A 0/3 B 0/3, payload A=100000 B=50000, two holds unchanged')
+      step='RESUME'
+      await expect('RESUME','BOTH 600000 100000')
+      pass('separate networks, router counters and both endpoints verified, no default route')
+    }else await expect('START','BOTH 600000 100000')
     check(db.confirm(A,a.session,startA,600000).available===600000)
     check(db.confirm(B,b.session,startB,100000).available===700000)
     refused(()=>db.confirm(B,b.session,startB,100000))
     refused(()=>db.reserve(B,a.session,id(),1000))
-    console.log('PASS DP116 both tunnels active, verified payload A=600000 B=100000, duplicate and crossed session refused')
+    pass('both tunnels active, verified payload A=600000 B=100000, duplicate and crossed session refused')
     step='HALF'
     const ongoing=id()
     db.reserve(B,b.session,ongoing,200000)
@@ -69,11 +84,11 @@ async function exercise(file,send,read){
       check(other.held===200000&&other.used===100000&&other.available===500000)
       const bytes=225000+i*25000
       await expect('PROBE','PROBE '+(i+1)+' '+bytes)
-      console.log('PASS DP116 '+step+' A 0/3 B received='+bytes+' pending='+db.pending().length)
+      pass(step+' A 0/3 B received='+bytes+' pending='+db.pending().length)
     })
     const ongoingResult=db.confirm(B,b.session,ongoing,200000)
     check(ongoingResult.held===0&&ongoingResult.available===500000&&ongoingResult.used===300000)
-    console.log('PASS DP116 A removed with 600000 left, A 0/12, B completed the same reservation, B remaining=500000')
+    pass('A removed with 600000 left, A 0/12, B completed the same reservation, B remaining=500000')
     step='REOPEN'
     db.close()
     db=null
@@ -94,15 +109,17 @@ async function exercise(file,send,read){
     refused(()=>db.reserve(B,b.session,id(),1))
     refused(()=>db.connect(B,kb,b.ticket))
     check(db.current(B).used===800000&&db.current(B).revoked===0&&db.current(A).used===600000)
-    console.log('PASS DP116 after reopening SQLite and cycling the interfaces A 0/3, B reached 800000, B 0/3 at zero')
+    pass('after reopening SQLite and cycling the interfaces A 0/3, B reached 800000, B 0/3 at zero')
   }finally{db?.close()}
 }
-async function main(){
+async function run(routed){
+  mode=routed?'DP117':'DP116'
+  step='START'
   check(process.platform==='linux'&&process.getuid()!==0)
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dp116-'))
   let child,exit
   try{
-    child=spawn('sudo',['-n','--','/usr/bin/python3','-I','-B','-S','-u',path.join(__dirname,'wire.py')],{
+    child=spawn('sudo',['-n','--','/usr/bin/python3','-I','-B','-S','-u',path.join(__dirname,'wire.py'),...(routed?['--routed']:[])],{
       stdio:['pipe','pipe','ignore'],timeout:110000,shell:false})
     exit=new Promise(resolve=>{
       child.once('error',()=>resolve(false))
@@ -119,7 +136,7 @@ async function main(){
       }
       return item.value
     }
-    await exercise(path.join(dir,'quota.sqlite'),cmd=>child.stdin.write(cmd+'\n'),read)
+    await exercise(path.join(dir,'quota.sqlite'),cmd=>child.stdin.write(cmd+'\n'),read,routed)
     step='CLEANUP'
     check(await read()==='CLEAN')
     check(await exit)
@@ -129,7 +146,11 @@ async function main(){
     fs.rmSync(dir,{recursive:true,force:true})
     check(!fs.existsSync(dir))
   }
-  console.log('PASS DP116 two peers removed, interfaces closed and temporary ledger removed')
+  console.log('PASS '+mode+' two peers removed, interfaces closed and temporary ledger removed')
+}
+async function main(){
+  await run(false)
+  await run(true)
 }
 module.exports={exercise}
-if(require.main===module)main().catch(()=>{console.error('FAIL DP116 '+step);process.exitCode=1})
+if(require.main===module)main().catch(()=>{console.error('FAIL '+mode+' '+step);process.exitCode=1})

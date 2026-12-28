@@ -1,6 +1,6 @@
-# DataPlus 10.16 — Révocation interrompue dans un foyer
+# DataPlus 10.17 — Accès au foyer depuis deux réseaux simulés
 
-Ce laboratoire associe un registre SQLite temporaire aux mesures de deux clients WireGuard dans trois espaces réseau anonymes. Il ne modifie ni les interfaces du foyer ni une base distante. Les adresses et les identités sont fictives. Aucune route par défaut n’est créée.
+Ce laboratoire associe un registre SQLite temporaire aux mesures de deux clients WireGuard dans des espaces réseau anonymes. Il ne modifie ni les interfaces du foyer ni une base distante. Les adresses et les identités sont fictives. Aucune route par défaut n’est créée.
 
 Depuis la racine du dépôt, le test du registre seul se lance avec
 ~~~
@@ -18,7 +18,15 @@ Le test complet de la branche inclut cette étape dans la commande existante
 bash labs/quota/check.sh --native
 ~~~
 
-## Résultats exigés
+## Deux parcours obligatoires
+
+La commande native exécute d’abord la 10.16 sur des liens directs. La 10.17 refait le parcours avec de nouvelles clés et un registre neuf. Quatre espaces réseau isolent les deux clients, la passerelle du foyer et un routeur sans clé WireGuard. Le routeur relie trois sous-réseaux de documentation distincts. Seul son espace réseau active le transfert IPv4 pendant l’essai. Chaque client dispose uniquement d’une route explicite vers le point de terminaison du foyer en plus de ses routes locales et du tunnel. Aucun lien ne mène au réseau de la machine hôte.
+
+Après 100 000 octets reçus par A et 50 000 par B, le routeur élimine temporairement les paquets vers le foyer. Les compteurs d’entrée des deux liens doivent augmenter et les trois demandes de chaque client doivent rester sans réponse. Les deux réservations restent intactes, sans débit confirmé et avec refus d’une réservation supplémentaire. Le banc rétablit ensuite le trajet et envoie les blocs restants dans les mêmes sessions. Il vérifie les points de terminaison appris par WireGuard et les compteurs de transit du routeur, puis poursuit tous les contrôles de révocation.
+
+Le banc pilote la pause et la reprise. Il ne teste ni la retransmission automatique de blocs perdus, ni la découverte d’une box, ni la traduction d’adresses (NAT), ni un relais Internet.
+
+## Résultats exigés pour les deux parcours
 
 1. Les deux appareils envoient des demandes simultanées. La passerelle vérifie les deux négociations et les octets transportés. Les clients vérifient chaque réponse avant la confirmation du débit.
 2. A reçoit 600 000 octets sur 1 200 000. B reçoit 100 000 octets et réserve 200 000 de plus. À mi-parcours de cette réservation, la passerelle retire les adresses autorisées de A et vérifie le blocage. SQLite invalide son accès et inscrit le retrait à terminer dans une même transaction.
