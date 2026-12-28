@@ -1,0 +1,135 @@
+'use strict'
+const {open}=require('./foyer.cjs')
+const fs=require('node:fs'),path=require('node:path'),os=require('node:os')
+const {fork}=require('node:child_process'),{once}=require('node:events')
+const assert=require('node:assert/strict')
+const H='d'.repeat(32),A='a'.repeat(32),B='b'.repeat(32)
+const ka=Buffer.alloc(32,4).toString('base64'),kb=Buffer.alloc(32,7).toString('base64')
+const req=n=>n.toString(16).padStart(32,'0')
+if(process.argv[2]==='worker'){
+  process.once('message',m=>{
+    let db
+    try{
+      db=open(m.file,H)
+      let out
+      if(m.operation==='consume'){
+        db.reserve(A,m.session,req(m.n),600000)
+        out=true
+      }else if(m.operation==='restart'){
+        const a=db.connect(A,ka,m.a)
+        const b=db.connect(B,kb,m.b)
+        out={a,b}
+      }else if(m.operation==='revoke'){
+        out=db.revoke(A)
+      }else throw Error()
+      db.close();db=null
+      process.send({ok:true,out},()=>process.disconnect())
+    }catch{
+      db?.close()
+      process.send({ok:false},()=>process.disconnect())
+    }
+  })
+}else{
+  const test=require('node:test')
+  async function worker(m){
+    const p=fork(__filename,['worker'],{stdio:['ignore','ignore','ignore','ipc'],execArgv:['--no-warnings']})
+    const exit=once(p,'close')
+    let data
+    p.on('message',v=>data=v)
+    p.send(m)
+    const [status]=await exit
+    assert.equal(status,0)
+    assert.ok(data)
+    return data
+  }
+  function setup(t){
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dp115-'))
+    const file=path.join(dir,'foyer.db')
+    let db=open(file,H,{create:true})
+    const a=db.connect(A,ka,db.approve(A,ka,1200000).ticket)
+    const b=db.connect(B,kb,db.approve(B,kb,800000).ticket)
+    t.after(()=>{db?.close();fs.rmSync(dir,{recursive:true,force:true})})
+    return {file,a,b,get db(){return db},close(){db.close();db=null},reopen(){db=open(file,H)}}
+  }
+  test('Deux appareils, reprise et révocation sélective avec solde positif',async t=>{
+    const x=setup(t)
+    x.db.reserve(A,x.a.session,req(1),600000)
+    x.db.confirm(A,x.a.session,req(1),600000)
+    x.db.reserve(B,x.b.session,req(2),100000)
+    x.db.confirm(B,x.b.session,req(2),100000)
+    x.close()
+    const restored=await worker({operation:'restart',file:x.file,a:x.a.ticket,b:x.b.ticket})
+    assert.equal(restored.ok,true)
+    const {a,b}=restored.out
+    assert.equal(a.available,600000)
+    assert.equal(b.available,700000)
+    x.reopen()
+    assert.throws(()=>x.db.reserve(A,x.a.session,req(3),1000))
+    assert.throws(()=>x.db.connect(A,ka,x.a.ticket))
+    x.db.reserve(B,b.session,req(4),200000)
+    const before=x.db.current(B)
+    const r=await worker({operation:'revoke',file:x.file})
+    assert.equal(r.ok,true)
+    assert.equal(r.out.revoked,1)
+    assert.equal(r.out.available,600000)
+    assert.deepEqual(x.db.current(B),before)
+    assert.throws(()=>x.db.connect(A,ka,a.ticket))
+    assert.throws(()=>x.db.reserve(A,a.session,req(5),1000))
+    assert.equal(x.db.confirm(B,b.session,req(4),200000).available,500000)
+    x.close();x.reopen()
+    assert.throws(()=>x.db.connect(A,ka,a.ticket))
+    assert.throws(()=>x.db.approve(A,ka,1200000))
+    assert.throws(()=>x.db.approve(req(6),ka,1200000))
+    assert.equal(x.db.connect(B,kb,b.ticket).available,500000)
+  })
+  test('Deux processus concurrents et une seule réservation',async t=>{
+    const x=setup(t)
+    const results=await Promise.all([10,11].map(n=>worker({operation:'consume',file:x.file,session:x.a.session,n})))
+    assert.equal(results.filter(r=>r.ok).length,1)
+    assert.equal(x.db.current(A).held,600000)
+    assert.equal(x.db.current(A).used,0)
+    assert.equal(x.db.current(B).available,800000)
+  })
+  test('Double débit, mauvaise taille et confirmation croisée refusés',t=>{
+    const x=setup(t)
+    x.db.reserve(A,x.a.session,req(1),200000)
+    assert.throws(()=>x.db.confirm(B,x.b.session,req(1),200000))
+    assert.throws(()=>x.db.confirm(A,x.b.session,req(1),200000))
+    assert.throws(()=>x.db.confirm(A,x.a.session,req(1),1))
+    assert.equal(x.db.confirm(A,x.a.session,req(1),200000).used,200000)
+    assert.throws(()=>x.db.confirm(A,x.a.session,req(1),200000))
+    assert.throws(()=>x.db.reserve(A,x.a.session,req(1),200000))
+    assert.equal(x.db.current(A).available,1000000)
+  })
+  test('Révocation pendant une réservation non confirmée',t=>{
+    const x=setup(t)
+    x.db.reserve(A,x.a.session,req(1),100000)
+    x.db.revoke(A)
+    x.close();x.reopen()
+    assert.throws(()=>x.db.confirm(A,x.a.session,req(1),100000))
+    assert.throws(()=>x.db.connect(A,ka,x.a.ticket))
+    assert.equal(x.db.current(A).held,100000)
+    assert.equal(x.db.current(A).used,0)
+    assert.equal(x.db.current(A).available,1100000)
+    assert.equal(x.db.current(B).held,0)
+  })
+  test('Quota atteint sur B et A toujours autorisé',t=>{
+    const x=setup(t)
+    assert.throws(()=>x.db.reserve(B,x.b.session,req(2),800001))
+    x.db.reserve(B,x.b.session,req(2),800000)
+    assert.equal(x.db.confirm(B,x.b.session,req(2),800000).available,0)
+    assert.throws(()=>x.db.connect(B,kb,x.b.ticket))
+    assert.throws(()=>x.db.reserve(B,x.b.session,req(3),1))
+    assert.equal(x.db.reserve(A,x.a.session,req(3),1).held,1)
+  })
+  test('Mauvais foyer, clé échangée et jeton échangé refusés',t=>{
+    const x=setup(t)
+    assert.throws(()=>open(x.file,req(9)))
+    assert.throws(()=>x.db.connect(A,kb,x.a.ticket))
+    assert.throws(()=>x.db.connect(A,ka,x.b.ticket))
+    assert.throws(()=>x.db.connect(B,ka,x.a.ticket))
+    assert.throws(()=>x.db.reserve(A,x.b.session,req(1),1))
+    const bytes=fs.readFileSync(x.file)
+    for(const v of [ka,kb,x.a.session,x.a.ticket,x.b.session,x.b.ticket])assert.ok(!bytes.includes(v))
+  })
+}

@@ -33,11 +33,13 @@ node_modules/.bin/tsc --ignoreConfig --noEmit --target es2022 --strict --module 
 env -i PATH="$PATH" psql -Xwq -h "$lab" -v ON_ERROR_STOP=1 -d dataplus_quota_lab -f labs/quota/households/households.sql
 node --import tsx --test labs/quota/households/households.test.ts
 node --import tsx --test labs/quota/households/parallel.test.ts
+node --no-warnings --test labs/quota/family/essais.cjs
 case "${1:-}" in
   --native)
     bash scripts/phase9/native.sh --quota-lab
     bash scripts/phase9/native.sh --packet-limit
     bash labs/quota/households/native.sh
+    node --no-warnings labs/quota/family/native.cjs
     ;;
   --userspace) bash scripts/phase9/userspace.sh --quota-lab ;;
   "") ;;
