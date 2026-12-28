@@ -5,14 +5,18 @@ import 'package:cryptography/cryptography.dart' show Sha256;
 
 /// One request covers at most eight blocks. Block 999 is always sent alone.
 class QuotaBlocks {
-  final Uint8List _bytes=Uint8List(1000000);
+  final int total;
+  QuotaBlocks([this.total=1000]) {
+    if(![400,600,1000].contains(total)) throw ArgumentError('Unsupported segment');
+  }
+  late final Uint8List _bytes=Uint8List(total*1000);
   final Uint8List _seen=Uint8List(1000);
   int _start=0;
   int _count=0;
   int get start=>_start;
   int get count=>_count;
-  bool get complete=>_count==1000;
-  int get limit => _start==999 ? 1000 : (_start+8).clamp(0,999).toInt();
+  bool get complete=>_count==total;
+  int get limit => _start==total-1 ? total : (_start+8).clamp(0,total-1).toInt();
   bool accept(Uint8List packet) {
     if (complete || packet.length!=1004) throw StateError('Unexpected block');
     final i=ByteData.sublistView(packet).getUint32(0);
@@ -46,11 +50,11 @@ class LocalTicket {
   LocalTicket._(this.ip,this.port,this.token,this.pin);
   bool matches(List<int> der) => sha256.convert(der).toString()==pin;
   String mark(String key) {
-    final digest=sha256.convert(utf8.encode('DP4|$token|$key')).toString().toUpperCase();
+    final digest=sha256.convert(utf8.encode('DP5|$token|$key')).toString().toUpperCase();
     return '${digest.substring(0,5)} ${digest.substring(5,10)}';
   }
   static LocalTicket? parse(String? raw) {
-    if(raw==null || raw.length>136 || !raw.startsWith('DP4~')) return null;
+    if(raw==null || raw.length>136 || !raw.startsWith('DP5~')) return null;
     final parts=raw.substring(4).split('~');
     if(parts.length!=4) return null;
     final fields=parts.first.split('.');
@@ -68,5 +72,18 @@ class LocalTicket {
        !RegExp(r'^[a-f0-9]{32}$').hasMatch(parts[2]) ||
        !RegExp(r'^[a-f0-9]{64}$').hasMatch(parts[3])) return null;
     return LocalTicket._(parts[0],port,parts[2],parts[3]);
+  }
+}
+
+class Grant {
+  final String key;
+  final String next;
+  Grant._(this.key,this.next);
+  static Grant parse(String line,int expected) {
+    final m=RegExp(r'^KEY ([A-Za-z0-9+/]{43}=) ([a-f0-9]{64}) (600|400)$').firstMatch(line);
+    if(m==null || m[3]!=expected.toString() ||
+        base64Encode(base64Decode(m[1]!))!=m[1] ||
+        base64Decode(m[1]!).every((b)=>b==0)) throw StateError('Invalid grant');
+    return Grant._(m[1]!,m[2]!);
   }
 }

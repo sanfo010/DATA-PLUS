@@ -95,7 +95,7 @@ class MainActivity : FlutterActivity() {
             val pending = scanning
             scanning = null
             val raw = if (resultCode == Activity.RESULT_OK) data?.getStringExtra("SCAN_RESULT") else null
-            pending?.success(raw?.takeIf { it.length <= 136 && it.startsWith("DP4~") })
+            pending?.success(raw?.takeIf { it.length <= 136 && it.startsWith("DP5~") })
             return
         }
         if (requestCode != 8792) {

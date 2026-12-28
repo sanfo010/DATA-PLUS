@@ -7,7 +7,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:wireguard_flutter/wireguard_flutter.dart';
 import 'device_peers/device_peer_client.dart' show newIdempotencyKey;
-import 'security/wireguard_identity_store.dart';
 import 'security/wireguard_key_generator.dart';
 
 const bridge = MethodChannel('dataplus/usb');
@@ -30,10 +29,11 @@ class UsbTest extends StatefulWidget {
 }
 
 class _UsbTestState extends State<UsbTest> {
-  String heading = 'Lier ce téléphone · v4';
-  String info = 'Sur le même Wi-Fi privé, scanne le QR de ton PC. La caméra lit le code sur ce téléphone sans enregistrer de photo. Compare les repères avant d’autoriser le test de 1 Mo fictif. '
-      'Seule cette application utilisera le VPN de test vers 10.78.0.1. '
-      'Aucun accès Internet par le tunnel. Utilise ce téléphone avec l’accord de son propriétaire.';
+  String heading='Reconnecter ce téléphone · v5';
+  String info='Sur le même Wi-Fi privé, scanne un seul QR. Compare le repère du PC. Garde cet écran ouvert pendant les redémarrages du service. '
+    'La caméra lit le QR localement sans photo enregistrée. Les clés de test restent en mémoire pendant cet essai. '
+    'Seule cette application utilise le VPN vers 10.78.0.1 pour 1 Mo fictif, sans Internet. Utilise cet appareil avec l’accord de son propriétaire.';
+  WireGuardKeyPair? identity;
   bool busy = false;
   bool finished = false;
   bool passed = false;
@@ -46,21 +46,28 @@ class _UsbTestState extends State<UsbTest> {
     if (busy || finished) return;
     setState(() {busy = true;});
     final wg = WireGuardFlutter.instance;
-    final store = WireGuardIdentityStore();
-    const user = 'wifi-qr-only';
-    const device = 'local-probe';
-    Socket? control;
+    String? token;
+    SecureSocket? control;
     RawDatagramSocket? probe;
-    var stage = 'préparation Wi-Fi';
-    var requested = false;
-    var mayHaveWritten = false;
-
-    var stopped = true;
-    var removed = true;
+    var stage='préparation Wi-Fi';
+    var requested=false;
     var waitForWifi=false;
-    var stats = '';
-    var verifiedBlocks=0;
     var failure='PREPARATION';
+    var verifiedBlocks=0;
+    var success=false;
+    Future<bool> stopTunnel() async {
+      try {
+        if(requested){
+          await wg.stopVpn().timeout(const Duration(seconds: 8));
+          for(var i=0;i<20 && await bridge.invokeMethod<bool>('active')==true;i++){
+            await Future<void>.delayed(const Duration(milliseconds:250));
+          }
+          if(await bridge.invokeMethod<bool>('active')!=false)return false;
+          requested=false;
+        }
+        return true;
+      }catch(_){return false;}
+    }
     try {
       if(await bridge.invokeMethod<bool>('wifi')!=true){
         waitForWifi=true;
@@ -84,61 +91,85 @@ class _UsbTestState extends State<UsbTest> {
         throw StateError('VPN busy');
       }
       stage = 'identité locale';
-      final pair = await WireGuardKeyGenerator().generate();
-      // A save can fail after persisting the key but before updating the index.
-      mayHaveWritten = true;
-      await store.save(user, device, StoredWireGuardIdentity(
-          publicKey: pair.publicKey, privateKey: pair.privateKey));
-      final saved = await store.read(user, device);
-      if (saved == null || saved.publicKey != pair.publicKey || saved.privateKey != pair.privateKey) {
-        throw StateError('Local key mismatch');
-      }
-
-      stage='liaison Wi-Fi avec le PC';
-      failure='WIFI';
-      show('Connexion Wi-Fi','Vérification de la passerelle locale…');
-      bool matches(X509Certificate cert) => ticket.matches(cert.der);
-      final tcp=await SecureSocket.connect(InternetAddress(ticket.ip),ticket.port,
-          timeout:const Duration(seconds:12),
-          context:SecurityContext(withTrustedRoots:false),
-          onBadCertificate:matches);
-      control=tcp;
-      final peer=tcp.peerCertificate;
-      if(peer==null || !matches(peer)){
-        tcp.destroy();
-        control=null;
-        throw StateError('Wrong PC');
-      }
-      tcp.setOption(SocketOption.tcpNoDelay,true);
-      final server = Completer<String>();
-      final cut = Completer<String>();
-      final result = Completer<String>();
-      var closed = false;
-      void end() {
-        closed = true;
-        if (!server.isCompleted) server.complete('');
-        if (!cut.isCompleted) cut.complete('');
-        if (!result.isCompleted) result.complete('');
-      }
-      tcp.cast<List<int>>().transform(utf8.decoder).transform(const LineSplitter()).listen((line) {
-        if (line.length > 4096) {end(); return;}
-        if (line.startsWith('KEY ') && !server.isCompleted) {
-          server.complete(line.substring(4));
-        } else if (line.startsWith('CUT ') && !cut.isCompleted) {
-          cut.complete(line.substring(4));
-        } else if (line == 'PASS' && !result.isCompleted) {
-          result.complete(line);
+      identity=await WireGuardKeyGenerator().generate();
+      for (var round=0;round<3;round++){
+        final size=round==0?600:400;
+        final offset=round==0?0:600;
+        stage=round==0?'liaison Wi-Fi avec le PC':round==1?'reconnexion au PC':'vérification de la révocation';
+        failure='WIFI';
+        show(round==0?'Connexion Wi-Fi':round==1?'600 000 octets reçus':'1 Mo vérifié',
+          round==0?'Vérification du PC…':round==1?'Le service redémarre. Reconnexion automatique sans nouveau QR…':'Le PC a révoqué cet appareil. Vérification du refus…');
+        if(round>0)await Future<void>.delayed(const Duration(milliseconds:1200));
+        SecureSocket? attempt;
+        for(var i=0;i<(round==0?1:14);i++){
+          if(await bridge.invokeMethod<bool>('wifi')!=true || await bridge.invokeMethod<bool>('local',ticket.ip)!=true)throw StateError('Network changed');
+          try{
+            attempt=await SecureSocket.connect(InternetAddress(ticket.ip),ticket.port,
+              timeout:Duration(seconds:round==0?12:3),context:SecurityContext(withTrustedRoots:false),
+              onBadCertificate:(cert)=>ticket.matches(cert.der));
+            break;
+          } on SocketException {
+            if(round==0)rethrow;
+            await Future<void>.delayed(const Duration(milliseconds:650));
+          }
         }
-      }, onError: (_) => end(), onDone: end);
-      tcp.writeln('HELLO $nonce ${saved.publicKey}');
-      stage='autorisation du propriétaire';
-      failure='APPROBATION';
-      show(ticket.mark(saved.publicKey),'Compare ce repère avec le PC. Autorise uniquement si les deux sont identiques. En cas de différence, refuse sur le PC.');
-      final pub = await server.future.timeout(const Duration(seconds: 75));
-      if (!RegExp(r'^[A-Za-z0-9+/]{43}=$').hasMatch(pub) || base64Encode(base64Decode(pub)) != pub) {
-        throw StateError('Gateway unavailable');
-      }
-
+        if(attempt==null)throw StateError('Unavailable');
+        final SecureSocket tcp=attempt;
+        control=tcp;
+        final peer=tcp.peerCertificate;
+        if(peer==null||!ticket.matches(peer.der))throw StateError('Wrong PC');
+        tcp.setOption(SocketOption.tcpNoDelay,true);
+        final server=Completer<String>();
+        final cut=Completer<String>();
+        final result=Completer<String>();
+        final next=Completer<String>();
+        var closed=false;
+        void end(){
+          closed=true;
+          for(final c in [server,cut,result,next]){
+            if(!c.isCompleted)c.complete('');
+          }
+        }
+        tcp.cast<List<int>>().transform(utf8.decoder).transform(const LineSplitter()).listen((line){
+          if(line.length>256){end();return;}
+          if(!server.isCompleted && (line.startsWith('KEY ')||line=='REVOKED')){
+            server.complete(line);
+          }else if(line.startsWith('CUT ')&&!cut.isCompleted){
+            cut.complete(line.substring(4));
+          }else if(line=='PASS'&&!result.isCompleted){
+            result.complete(line);
+          }else if((line=='NEXT'||line=='DONE')&&!next.isCompleted){
+            next.complete(line);
+          }else{end();}
+        },onError:(_)=>end(),onDone:end);
+        final saved=identity;
+        if(saved==null)throw StateError('Identity missing');
+        if(round==0){
+          tcp.writeln('HELLO $nonce ${saved.publicKey}');
+          failure='APPROBATION';
+          stage='autorisation du propriétaire';
+          show(ticket.mark(saved.publicKey),'Compare les deux repères. Autorise sur le PC uniquement s’ils sont identiques.');
+        }else{
+          failure=round==1?'REPRISE':'REVOCATION';
+          if(token==null)throw StateError('Missing session');
+          tcp.writeln('RESUME $token ${saved.publicKey}');
+        }
+        final reply=await server.future.timeout(const Duration(seconds:85));
+        if(closed)throw StateError('Closed');
+        if(round==2){
+          if(reply!='REVOKED'||verifiedBlocks!=1000||requested||await bridge.invokeMethod<bool>('active')!=false)throw StateError('Revocation missing');
+          identity=null;
+          token=null;
+          tcp.writeln('CLEAN');
+          await tcp.flush();
+          if(await next.future.timeout(const Duration(seconds:10))!='DONE')throw StateError('No receipt');
+          success=true;
+          break;
+        }
+        final grant=Grant.parse(reply,size);
+        if(token==grant.next)throw StateError('Reused session');
+        token=grant.next;
+        final pub=grant.key;
       stage = 'autorisation VPN';
       failure='VPN';
       show('Autorisation VPN', 'Confirme la demande Android pour ce test uniquement. Tu peux aussi la refuser.');
@@ -171,10 +202,10 @@ PersistentKeepalive = 0
       stage = 'transfert WireGuard';
       failure='SOCKET';
       await Future<void>.delayed(const Duration(milliseconds: 500));
-      show('Quota de 1 Mo', 'Réception de 1 000 blocs dans le tunnel…');
+      show('Quota de 1 Mo', 'Réception de $size blocs dans ce tunnel…');
       final socket = await RawDatagramSocket.bind('10.78.0.10', 0);
       probe = socket;
-      final batch = QuotaBlocks();
+      final batch = QuotaBlocks(size);
       final received = Completer<void>();
       final session = newIdempotencyKey();
       bool unexpected = false;
@@ -201,12 +232,12 @@ PersistentKeepalive = 0
           final previous=batch.start;
           if(!batch.accept(d.data)) return;
           retries=0;
-          verifiedBlocks=batch.count;
+          verifiedBlocks=offset+batch.count;
           if (batch.complete) {
             received.complete();
           } else {
             if(batch.count==1 || batch.count%25==0) {
-              show('Quota de 1 Mo', '${batch.count} blocs reçus sur 1 000.');
+              show('Quota de 1 Mo', '$verifiedBlocks blocs reçus sur 1 000.');
             }
             if(previous!=batch.start) ask();
           }
@@ -219,7 +250,7 @@ PersistentKeepalive = 0
         if (closed) {fail('LIAISON');return;}
         if (batch.count!=last) {last=batch.count;return;}
         if (++retries>12) {fail('ATTENTE');return;}
-        show('Reprise du transfert', '${batch.count} blocs reçus sur 1 000. Essai $retries sur 12.');
+        show('Reprise du transfert', '$verifiedBlocks blocs reçus sur 1 000. Essai $retries sur 12.');
         try {ask();} catch (_) {fail('ENVOI');}
       });
       try {
@@ -228,7 +259,7 @@ PersistentKeepalive = 0
       if (!batch.complete || unexpected || closed) throw StateError('Transfer incomplete');
       failure='RECU';
       stage='confirmation de réception';
-      show('1 Mo reçu', 'Vérification du contenu et de la coupure…');
+      show('Segment reçu', 'Vérification du contenu et de la coupure…');
       final digest=await batch.receipt();
       tcp.writeln('RECEIPT $digest');
       final counters = await cut.future.timeout(const Duration(seconds: 8));
@@ -244,47 +275,42 @@ PersistentKeepalive = 0
       if (await result.future.timeout(const Duration(seconds: 5)) != 'PASS' || unexpected) {
         throw StateError('Cutoff not confirmed');
       }
-      stats = '1 000 000 octets utiles reçus et vérifiés dans WireGuard. Aucune réponse après la coupure.';
-    } catch (_) {
-      // Never print raw VPN errors, configuration, keys or the QR invitation.
-    } finally {
+        socket.close();
+        probe=null;
+        failure='NETTOYAGE';
+        stage='fermeture du tunnel';
+        if(!await stopTunnel())throw StateError('Tunnel active');
+        tcp.writeln('CLOSED');
+        await tcp.flush();
+        if(await next.future.timeout(const Duration(seconds:16))!='NEXT')throw StateError('No restart');
+        tcp.destroy();
+        control=null;
+      }
+    }catch(_){
+      // Never log an invitation, VPN key or reconnection token.
+    }finally{
       probe?.close();
-      if (requested) {
-        try {
-          await wg.stopVpn().timeout(const Duration(seconds: 8));
-          for (var n = 0; n < 15 && await bridge.invokeMethod<bool>('active') == true; n++) {
-            await Future<void>.delayed(const Duration(milliseconds: 250));
-          }
-          stopped = await bridge.invokeMethod<bool>('active') == false;
-        } catch (_) {stopped = false;}
-      }
-      if (mayHaveWritten) {
-        try {
-          await store.delete(user, device);
-          removed = await store.read(user, device) == null;
-        } catch (_) {removed = false;}
-      }
-      removedForRetry=stopped&&removed;
-      passed = stats.isNotEmpty && stopped && removed;
-      try {
-        if(!stopped || !removed) failure='NETTOYAGE';
-        control?.writeln(passed ? 'CLOSED' : 'ERROR $failure $verifiedBlocks');
-        await control?.flush().timeout(const Duration(seconds: 2));
-        await control?.close().timeout(const Duration(seconds: 2));
-      } catch (_) {}
+      final stopped=await stopTunnel();
+      identity=null;
+      token=null;
+      if(!stopped)failure='NETTOYAGE';
+      try{
+        if(!success)control?.writeln('ERROR $failure $verifiedBlocks');
+        await control?.flush().timeout(const Duration(seconds:2));
+      }catch(_){}
       control?.destroy();
-      finished = !waitForWifi;
-      busy = false;
-      if (waitForWifi) {
-        if(mounted) setState(() {});
-      } else if (!stopped) {
-        show('Arrêt à vérifier', 'Ouvre les réglages VPN Android et déconnecte uniquement DataPlus Quota si nécessaire.');
-      } else if (!removed) {
-        show('Nettoyage incomplet', 'Étape – $stage. La suppression de la clé de test locale reste à vérifier.');
-      } else if (passed) {
-        show('Test réussi', '$stats VPN arrêté et clé de test supprimée.');
-      } else {
-        show('Test interrompu', 'Étape en cause – $stage. $verifiedBlocks blocs sur 1 000. Code $failure. VPN arrêté et clé supprimée.');
+      removedForRetry=stopped;
+      passed=success&&stopped;
+      finished=!waitForWifi;
+      busy=false;
+      if(waitForWifi){
+        if(mounted)setState((){});
+      }else if(!stopped){
+        show('Arrêt à vérifier','Dans les réglages VPN, déconnecte uniquement DataPlus Quota.');
+      }else if(passed){
+        show('Test réussi','Un QR, deux tunnels. 600 000 puis 400 000 octets reçus. Reconnexion refusée après révocation. VPN arrêté, clés de test libérées.');
+      }else{
+        show('Test interrompu','Étape en cause – $stage. $verifiedBlocks blocs sur 1 000. Code $failure. Aucun tunnel de test maintenu.');
       }
     }
   }
