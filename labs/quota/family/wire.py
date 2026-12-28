@@ -159,10 +159,16 @@ class Routed(Networks):
         wg('set','wgdp115','peer',self.keys['g'],'allowed-ips','10.78.0.1/32',
            'endpoint',self.destination('g')+':'+self.port)
 
+    def router_devices(self):
+        return {'lo','tog','toa','tob'}|({'tox'} if 'x' in self.fds else set())
+
+    def home_endpoint(self,p):
+        return self.links[p][0]+':51821'
+
     def inventory(self):
         for name in ('g','a','b','r'):
             self.select(name)
-            expected={'lo','tog','toa','tob'} if name=='r' else {'lo','wgdp115','uplink'}
+            expected=self.router_devices() if name=='r' else {'lo','wgdp115','uplink'}
             need({i['ifname'] for i in json.loads(ip('-j','link','show'))}==expected)
             for family in ('-4','-6'):
                 need(not ip(family,'route','show','default'))
@@ -179,7 +185,7 @@ class Routed(Networks):
         # Write only inside our disposable router. No uplink to the host exists.
         self.select('r')
         need(os.stat('/proc/self/ns/net').st_ino!=self.original)
-        need({i['ifname'] for i in json.loads(ip('-j','link','show'))}=={'lo','tog','toa','tob'})
+        need({i['ifname'] for i in json.loads(ip('-j','link','show'))}==self.router_devices())
         need(not ip('route','show','default'))
         with open('/proc/sys/net/ipv4/ip_forward','w') as f:
             f.write('1\n' if enabled else '0\n')
@@ -242,7 +248,7 @@ class Routed(Networks):
         need(t.received=={'a':100000,'b':50000})
         self.select('g')
         peers=dict(row.split() for row in wg('show','wgdp115','endpoints').splitlines())
-        need(peers=={self.keys[p]:self.links[p][0]+':51821' for p in ('a','b')})
+        need(peers=={self.keys[p]:self.home_endpoint(p) for p in ('a','b')})
         need(self.counters('a')>=100000 and self.counters('b')>=50000)
         # Temporarily discard the outer packets to the home at the router.
         # A direct link or a hidden shortcut would make the silence check fail.
@@ -273,9 +279,9 @@ class Routed(Networks):
         if 'r' in self.fds:
             self.select('r')
             devices={i['ifname'] for i in json.loads(ip('-j','link','show'))}
-            if devices=={'lo','tog','toa','tob'}:
+            if devices==self.router_devices():
                 self.forward(False)
-            for port in ('tog','toa','tob'):
+            for port in ('tog','toa','tob','tox'):
                 if port in devices:
                     ip('link','delete',port)
             need([i['ifname'] for i in json.loads(ip('-j','link','show'))]==['lo'])
@@ -294,7 +300,7 @@ class HomeNat(Routed):
     def box(self,*args,data=None):
         self.select('r')
         need(os.stat('/proc/self/ns/net').st_ino!=self.original)
-        need({i['ifname'] for i in json.loads(ip('-j','link','show'))}=={'lo','toa','tob','tog'})
+        need({i['ifname'] for i in json.loads(ip('-j','link','show'))}==self.router_devices())
         need(not ip('route','show','default'))
         return run('nft',*args,data=data)
 
@@ -320,6 +326,11 @@ class HomeNat(Routed):
             need(result.returncode!=0 and b'Network is unreachable' in result.stderr)
         self.select('r')
         ip('addr','add',self.external+'/32','dev','lo')
+        self.rules()
+        self.installed=True
+        self.forward(True)
+
+    def rules(self):
         phase('NAT FILTER')
         self.apply("""
 table ip dp118 {
@@ -349,10 +360,8 @@ table ip dp118 {
     }
 }
 """)
-        self.installed=True
-        self.forward(True)
 
-    def closed(self,t):
+    def check_closed(self,t):
         phase('NAT CLOSED')
         for p in ('a','b'):
             need(t.phone[p].sendto(os.urandom(16),t.dest)==16)
@@ -368,6 +377,9 @@ table ip dp118 {
         need(seen=={self.keys[p]:'0' for p in ('a','b')})
         need(self.packets('dp_inbound')==self.packets('dp_outbound')==0)
         reply('CLOSED 0 0')
+
+    def closed(self,t):
+        self.check_closed(t)
         expect('MAP')
         phase('NAT MAPPING')
         self.apply('add rule ip dp118 preroute118 iifname { "toa", "tob" } ip daddr 192.0.2.18 udp dport 41818 counter name dp_mapped dnat to 10.118.0.2:51821')
@@ -406,6 +418,137 @@ table ip dp118 {
                 tables=json.loads(self.box('-j','list','tables'))['nftables']
                 need(all(e.get('table',{}).get('name')!='dp118' for e in tables))
                 self.installed=False
+        finally:
+            super().close()
+
+class Relayed(HomeNat):
+    """No inbound mapping. The home starts both flows to a separate relay."""
+    relay='192.0.2.22'
+    ports={'a':'41901','b':'41902'}
+    child=None
+    control=None
+
+    def rules(self):
+        phase('RELAY LINK')
+        fd=self.fds['r']
+        self.allocate('x')
+        run('nsenter','--net=/proc/self/fd/'+str(fd),'--','ip','link','add','dev','tox',
+            'type','veth','peer','name','uplink','netns',str(os.getpid()),keep=(fd,))
+        ip('addr','add',self.relay+'/30','dev','uplink')
+        ip('link','set','uplink','up')
+        for p in ('a','b'):
+            ip('route','add',self.links[p][0]+'/32','via','192.0.2.21','dev','uplink')
+        need(not wg('show','interfaces'))
+        need(not ip('route','show','default') and not ip('-6','route','show','default'))
+        need({i['ifname'] for i in json.loads(ip('-j','link','show'))}=={'lo','uplink'})
+        self.select('r')
+        ip('addr','add','192.0.2.21/30','dev','tox')
+        ip('link','set','tox','up')
+        for p in ('g','a','b'):
+            self.select(p)
+            ip('route','add',self.relay+'/32','via',self.links[p][1],'dev','uplink')
+        phase('RELAY FILTER')
+        self.apply("""
+table ip dp118 {
+    counter blocked_a {}
+    counter blocked_b {}
+    counter dp_inbound {}
+    counter dp_outbound {}
+    counter dp_source {}
+    chain local_in {
+        type filter hook input priority filter; policy drop;
+        iifname "toa" ip daddr 192.0.2.18 udp dport 41818 counter name blocked_a drop
+        iifname "tob" ip daddr 192.0.2.18 udp dport 41818 counter name blocked_b drop
+    }
+    chain post119 {
+        type nat hook postrouting priority srcnat; policy accept;
+        iifname "tog" oifname "tox" ip saddr 10.118.0.2 ip daddr 192.0.2.22 udp sport 51821 udp dport {41901,41902} counter name dp_source snat to 192.0.2.21:51821
+    }
+    chain transit {
+        type filter hook forward priority filter; policy drop;
+        iifname "tog" oifname "tox" ip saddr 10.118.0.2 ip daddr 192.0.2.22 udp sport 51821 udp dport {41901,41902} counter name dp_outbound accept
+        iifname "tox" oifname "tog" ct state established ct status snat ip saddr 192.0.2.22 ip daddr 10.118.0.2 udp sport {41901,41902} udp dport 51821 counter name dp_inbound accept
+        iifname { "toa","tob" } oifname "tox" ip daddr 192.0.2.22 udp dport {41901,41902} accept
+        iifname "tox" oifname { "toa","tob" } ip saddr 192.0.2.22 udp sport {41901,41902} udp dport 51821 accept
+    }
+}
+""")
+
+    def rpc(self,command):
+        self.control.sendall(command)
+        values=list(map(int,self.control.recv(256).split()))
+        need(len(values)==8 and min(values)>=0)
+        return [values[:4],values[4:]]
+
+    def launch(self):
+        phase('RELAY PROCESS')
+        self.select('x')
+        self.control,other=socket.socketpair(type=socket.SOCK_SEQPACKET)
+        self.control.settimeout(4)
+        with other,open(os.path.join(os.path.dirname(__file__),'relay.py'),'rb') as script:
+            self.child=sp.Popen(['/usr/bin/python3','-I','-B','-S','-u','-',str(other.fileno())],
+                                stdin=script,stdout=sp.DEVNULL,stderr=sp.DEVNULL,env=ENV,cwd='/',
+                                user=65534,group=65534,extra_groups=[],pass_fds=(other.fileno(),))
+        need(self.control.recv(32)==b'READY')
+
+    def closed(self,t):
+        self.check_closed(t)
+        expect('RELAY')
+        self.launch()
+        phase('RELAY GUARD')
+        # Both clients try the channel assigned to the other before any home flow.
+        for p,wrong in [('a','b'),('b','a')]:
+            self.select(p)
+            with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as probe:
+                probe.bind((self.links[p][0],0))
+                need(probe.sendto(os.urandom(48),(self.relay,int(self.ports[wrong])))==48)
+        time.sleep(.2)
+        need(self.rpc(b'STATS')==[[0,0,0,1],[0,0,0,1]])
+        for p in ('a','b'):
+            self.select(p)
+            wg('set','wgdp115','peer',self.keys['g'],'allowed-ips','10.78.0.1/32',
+               'endpoint',self.relay+':'+self.ports[p])
+        phase('RELAY INIT')
+        self.select('g')
+        for p in ('a','b'):
+            wg('set','wgdp115','peer',self.keys[p],'endpoint',self.home_endpoint(p),
+               'persistent-keepalive','10')
+        for _ in range(30):
+            stats=self.rpc(b'STATS')
+            if all(min(row[:2])>0 for row in stats):
+                break
+            time.sleep(.1)
+        need(all(min(row[:2])>0 for row in stats))
+        need(self.packets('dp_source')>=2 and self.packets('dp_inbound')>0 and self.packets('dp_outbound')>0)
+
+    def home_endpoint(self,p):
+        return self.relay+':'+self.ports[p]
+
+    def pause(self):
+        phase('RELAY PAUSE')
+        for p in ('a','b'):
+            self.select(p)
+            need(wg('show','wgdp115','endpoints').split()==[self.keys['g'],self.home_endpoint(p)])
+        self.frozen=self.rpc(b'PAUSE')
+        for row,n in zip(self.frozen,[100,50]):
+            need(min(row[:2])>=n and row[2]==0 and row[3]==1)
+
+    def resume(self):
+        phase('RELAY RESUME')
+        for old,new in zip(self.frozen,self.rpc(b'RESUME')):
+            need(old[:2]==new[:2] and new[2]>=3 and new[3]==1)
+
+    def close(self):
+        try:
+            if self.control:
+                self.control.close()
+            if self.child:
+                try:
+                    need(self.child.wait(timeout=3)==0)
+                except sp.TimeoutExpired:
+                    self.child.kill()
+                    self.child.wait()
+                    raise
         finally:
             super().close()
 
@@ -544,7 +687,7 @@ def main():
     os.umask(0o077)
     signal.alarm(100)
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
-    modes={():Networks,('--routed',):Routed,('--nat',):HomeNat}
+    modes={():Networks,('--routed',):Routed,('--nat',):HomeNat,('--relay',):Relayed}
     net=modes[tuple(sys.argv[1:])]()
     try:
         net.setup()

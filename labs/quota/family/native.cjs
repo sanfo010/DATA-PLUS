@@ -14,6 +14,7 @@ function refused(f){
 }
 let step='START'
 function label(route){
+  if(route==='relay')return 'DP119'
   if(route==='nat')return 'DP118'
   return route?'DP117':'DP116'
 }
@@ -43,14 +44,20 @@ async function exercise(file,send,read,routed=false){
     step='FIRST_TRANSFERS'
     if(routed){
       step='TRANSIT'
-      if(routed==='nat'){
+      if(routed==='nat'||routed==='relay'){
         step='CLOSED'
         await expect('START','CLOSED 0 0')
         check(db.current(A).used===0&&db.current(B).used===0)
-        pass('no private route, box blocked both handshakes before mapping, no charge')
-        step='NAT'
-        await expect('MAP','OUTAGE 100000 50000')
-        pass('UDP destination translated, adjacent port blocked for both, return path verified')
+        pass(routed==='relay'?'no private route, both direct handshakes blocked, no charge':'no private route, box blocked both handshakes before mapping, no charge')
+        if(routed==='relay'){
+          step='RELAY'
+          await expect('RELAY','OUTAGE 100000 50000')
+          pass('two outbound home flows, no inbound mapping, fixed relay pairs, crossed probes refused')
+        }else{
+          step='NAT'
+          await expect('MAP','OUTAGE 100000 50000')
+          pass('UDP destination translated, adjacent port blocked for both, return path verified')
+        }
       }else await expect('START','OUTAGE 100000 50000')
       // Acknowledgement is deliberately withheld until the whole transfer.
       for(const [device,session,held] of [[A,a.session,600000],[B,b.session,100000]]){
@@ -58,7 +65,7 @@ async function exercise(file,send,read,routed=false){
         check(row.used===0&&row.held===held&&row.available===row.quota-held)
         refused(()=>db.reserve(device,session,id(),1))
       }
-      pass('router interrupted A 0/3 B 0/3, payload A=100000 B=50000, two holds unchanged')
+      pass((routed==='relay'?'relay':'router')+' interrupted A 0/3 B 0/3, payload A=100000 B=50000, two holds unchanged')
       step='RESUME'
       await expect('RESUME','BOTH 600000 100000')
       pass('separate networks, router counters and both endpoints verified, no default route')
@@ -131,7 +138,7 @@ async function run(routed){
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dp116-'))
   let child,exit
   try{
-    child=spawn('sudo',['-n','--','/usr/bin/python3','-I','-B','-S','-u',path.join(__dirname,'wire.py'),...(routed==='nat'?['--nat']:routed?['--routed']:[])],{
+    child=spawn('sudo',['-n','--','/usr/bin/python3','-I','-B','-S','-u',path.join(__dirname,'wire.py'),...(routed==='relay'?['--relay']:routed==='nat'?['--nat']:routed?['--routed']:[])],{
       stdio:['pipe','pipe','ignore'],timeout:110000,shell:false})
     exit=new Promise(resolve=>{
       child.once('error',()=>resolve(false))
@@ -158,11 +165,12 @@ async function run(routed){
     fs.rmSync(dir,{recursive:true,force:true})
     check(!fs.existsSync(dir))
   }
+  if(routed==='relay')console.log('PASS DP119 relay stopped, isolated NAT table removed and forwarding disabled')
   if(routed==='nat')console.log('PASS DP118 mapping removed and router forwarding disabled')
   console.log('PASS '+mode+' two peers removed, interfaces closed and temporary ledger removed')
 }
 async function main(){
-  for(const route of [false,true,'nat']){
+  for(const route of [false,true,'nat','relay']){
     try{await run(route)}catch{
       console.error('FAIL '+label(route)+' '+step)
       process.exitCode=1

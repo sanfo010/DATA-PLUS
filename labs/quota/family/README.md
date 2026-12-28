@@ -1,4 +1,4 @@
-# DataPlus 10.18 — Accès à travers une box virtuelle
+# DataPlus 10.19 — Relais isolé pour deux clients WireGuard
 
 Ce laboratoire associe un registre SQLite temporaire aux mesures de deux clients WireGuard dans des espaces réseau anonymes. Il ne modifie ni les interfaces du foyer ni une base distante. Les adresses et les identités sont fictives. Aucune route par défaut n’est créée.
 
@@ -18,7 +18,7 @@ Le test complet de la branche inclut cette étape dans la commande existante
 bash labs/quota/check.sh --native
 ~~~
 
-## Trois parcours obligatoires
+## Quatre parcours obligatoires
 
 La commande native exécute d’abord la 10.16 sur des liens directs. La 10.17 refait le parcours avec de nouvelles clés et un registre neuf. Quatre espaces réseau isolent les deux clients, la passerelle du foyer et un routeur sans clé WireGuard. Le routeur relie trois sous-réseaux de documentation distincts. Seul son espace réseau active le transfert IPv4 pendant l’essai. Chaque client dispose uniquement d’une route explicite vers le point de terminaison du foyer en plus de ses routes locales et du tunnel. Aucun lien ne mène au réseau de la machine hôte.
 
@@ -35,7 +35,17 @@ Le troisième parcours place la passerelle sur un réseau privé derrière le ro
 
 Le banc pilote la pause et la reprise. La redirection est explicite et propre à cette simulation. Il reste à tester la récupération automatique de blocs perdus, une box réelle, le NAT opérateur et un relais.
 
-## Résultats exigés pour les trois parcours
+### 10.19 — Relais sans redirection entrante
+
+Le quatrième parcours crée un cinquième espace réseau pour le relais. La box bloque les deux tentatives directes. Elle conserve ce blocage et traduit uniquement les adresses sources des flux ouverts par le foyer vers le relais. Les réponses ne sont acceptées vers le foyer que pour ces flux établis. Aucune redirection entrante n’est ajoutée.
+
+Le relais est un processus temporaire sans privilèges, sans interface WireGuard et sans clé de tunnel. Il transfère les datagrammes inchangés entre deux paires de points de terminaison fixées à l’avance. Un paquet ne peut ni choisir une destination, ni changer l’adresse enregistrée. Chaque canal attend un premier datagramme du foyer. Le banc vérifie le rejet de deux sondes croisées, les échanges dans les deux sens et les adresses apprises par les clients et la passerelle.
+
+Après 100 000 octets utiles pour A et 50 000 pour B, le banc suspend le transfert de datagrammes dans le relais. Il exige au moins trois paquets bloqués par canal et des compteurs de transmission inchangés. Il reprend ensuite les transferts et rejoue la révocation. Le processus doit sortir proprement avant le nettoyage de la box.
+
+Ce test utilise des adresses et des ports fixes dans des réseaux jetables. Le banc commande le passage au relais. Les clients sont joignables dans la simulation. Le relais ne gère ni authentification des utilisateurs, ni découverte de points de terminaison, ni changement d’adresse, ni limitation de débit. Il ne doit pas être exposé sur Internet. La traduction d’adresses côté opérateur, la sélection automatique du chemin et les réseaux mobiles réels restent à vérifier.
+
+## Résultats exigés pour les quatre parcours
 
 1. Les deux appareils envoient des demandes simultanées. La passerelle vérifie les deux négociations et les octets transportés. Les clients vérifient chaque réponse avant la confirmation du débit.
 2. A reçoit 600 000 octets sur 1 200 000. B reçoit 100 000 octets et réserve 200 000 de plus. À mi-parcours de cette réservation, la passerelle retire les adresses autorisées de A et vérifie le blocage. SQLite invalide son accès et inscrit le retrait à terminer dans une même transaction.
