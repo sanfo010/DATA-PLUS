@@ -1,4 +1,4 @@
-# DataPlus 10.17 — Accès au foyer depuis deux réseaux simulés
+# DataPlus 10.18 — Accès à travers une box virtuelle
 
 Ce laboratoire associe un registre SQLite temporaire aux mesures de deux clients WireGuard dans des espaces réseau anonymes. Il ne modifie ni les interfaces du foyer ni une base distante. Les adresses et les identités sont fictives. Aucune route par défaut n’est créée.
 
@@ -7,7 +7,7 @@ Depuis la racine du dépôt, le test du registre seul se lance avec
 node --no-warnings --test labs/quota/family/essais.cjs
 ~~~
 
-La validation native est réservée à une machine Linux jetable comme le runner Ubuntu 24.04 de cette branche. Elle utilise Node 24, Python 3.12, iproute2, util-linux, wireguard-tools et sudo sans interaction. Le gestionnaire Node s’exécute sans privilèges. Seul le processus Python qui crée les réseaux temporaires utilise sudo.
+La validation native est réservée à une machine Linux jetable comme le runner Ubuntu 24.04 de cette branche. Elle utilise Node 24, Python 3.12, iproute2, util-linux, wireguard-tools, nftables et sudo sans interaction. Le gestionnaire Node s’exécute sans privilèges. Seul le processus Python qui crée les réseaux temporaires utilise sudo.
 
 ~~~
 node --no-warnings labs/quota/family/native.cjs
@@ -18,15 +18,24 @@ Le test complet de la branche inclut cette étape dans la commande existante
 bash labs/quota/check.sh --native
 ~~~
 
-## Deux parcours obligatoires
+## Trois parcours obligatoires
 
 La commande native exécute d’abord la 10.16 sur des liens directs. La 10.17 refait le parcours avec de nouvelles clés et un registre neuf. Quatre espaces réseau isolent les deux clients, la passerelle du foyer et un routeur sans clé WireGuard. Le routeur relie trois sous-réseaux de documentation distincts. Seul son espace réseau active le transfert IPv4 pendant l’essai. Chaque client dispose uniquement d’une route explicite vers le point de terminaison du foyer en plus de ses routes locales et du tunnel. Aucun lien ne mène au réseau de la machine hôte.
 
 Après 100 000 octets reçus par A et 50 000 par B, le routeur élimine temporairement les paquets vers le foyer. Les compteurs d’entrée des deux liens doivent augmenter et les trois demandes de chaque client doivent rester sans réponse. Les deux réservations restent intactes, sans débit confirmé et avec refus d’une réservation supplémentaire. Le banc rétablit ensuite le trajet et envoie les blocs restants dans les mêmes sessions. Il vérifie les points de terminaison appris par WireGuard et les compteurs de transit du routeur, puis poursuit tous les contrôles de révocation.
 
-Le banc pilote la pause et la reprise. Il ne teste ni la retransmission automatique de blocs perdus, ni la découverte d’une box, ni la traduction d’adresses (NAT), ni un relais Internet.
+### 10.18 — Traduction d’adresses sur la box du foyer
 
-## Résultats exigés pour les deux parcours
+Le troisième parcours place la passerelle sur un réseau privé derrière le routeur. Les clients disposent uniquement du point de terminaison externe simulé. Le banc vérifie l’absence de route vers l’adresse privée de la passerelle. Il impose un filtrage par défaut dans le seul espace réseau de la box avant d’y activer le routage.
+
+1. Sans redirection, deux tentatives WireGuard sont observées sur la box. Il ne doit y avoir ni négociation réussie, ni transfert vers le foyer, ni débit. Le test retire puis recrée les pairs côté client pour écarter les datagrammes en attente.
+2. Une règle de traduction de destination (DNAT) redirige un seul port UDP externe vers WireGuard dans le foyer. Une sonde par client sur le port voisin doit rester bloquée. Le test vérifie les compteurs de traduction, les deux sens du transit et les adresses observées aux extrémités.
+3. Après les premiers blocs, le filtrage interrompt aussi les flux établis. Au moins six paquets doivent être bloqués. Les transferts reprennent après la levée du blocage. Le banc rejoue ensuite le contrôle des soldes et du retrait.
+4. Le banc désactive le routage avant de supprimer la table nftables temporaire et vérifie son absence. Les espaces réseau jetables sont libérés.
+
+Le banc pilote la pause et la reprise. La redirection est explicite et propre à cette simulation. Il reste à tester la récupération automatique de blocs perdus, une box réelle, le NAT opérateur et un relais.
+
+## Résultats exigés pour les trois parcours
 
 1. Les deux appareils envoient des demandes simultanées. La passerelle vérifie les deux négociations et les octets transportés. Les clients vérifient chaque réponse avant la confirmation du débit.
 2. A reçoit 600 000 octets sur 1 200 000. B reçoit 100 000 octets et réserve 200 000 de plus. À mi-parcours de cette réservation, la passerelle retire les adresses autorisées de A et vérifie le blocage. SQLite invalide son accès et inscrit le retrait à terminer dans une même transaction.

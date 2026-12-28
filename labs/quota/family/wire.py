@@ -150,6 +150,15 @@ class Routed(Networks):
         'b':('203.0.113.2','203.0.113.1','10.78.0.11'),
     }
 
+    port='51821'
+
+    def destination(self,target):
+        return self.links[target][0]
+
+    def configure_client(self):
+        wg('set','wgdp115','peer',self.keys['g'],'allowed-ips','10.78.0.1/32',
+           'endpoint',self.destination('g')+':'+self.port)
+
     def inventory(self):
         for name in ('g','a','b','r'):
             self.select(name)
@@ -161,7 +170,7 @@ class Routed(Networks):
                 need(not wg('show','interfaces'))
             else:
                 for target in (('a','b') if name=='g' else ('g',)):
-                    routes=json.loads(ip('-j','route','get',self.links[target][0]))
+                    routes=json.loads(ip('-j','route','get',self.destination(target)))
                     need(len(routes)==1 and routes[0]['dev']=='uplink')
                     need(routes[0]['gateway']==self.links[name][1])
                     need('dev wgdp115' in ip('route','get',self.links[target][2]))
@@ -193,10 +202,9 @@ class Routed(Networks):
             ip('link','set','uplink','up')
             self.wireguard(name,inner+('/24' if name=='g' else '/32'))
             for target in (('a','b') if name=='g' else ('g',)):
-                ip('route','add',self.links[target][0]+'/32','via',hop,'dev','uplink')
+                ip('route','add',self.destination(target)+'/32','via',hop,'dev','uplink')
             if name!='g':
-                wg('set','wgdp115','peer',self.keys['g'],'allowed-ips','10.78.0.1/32',
-                   'endpoint',self.links['g'][0]+':51821')
+                self.configure_client()
                 ip('route','add','10.78.0.1/32','dev','wgdp115','src',inner)
             self.select('r')
             ip('addr','add',hop+'/30','dev','to'+name)
@@ -207,6 +215,9 @@ class Routed(Networks):
         self.select('g')
         need(not wg('show','wgdp115','peers'))
         phase('ROUTER FORWARD')
+        self.enable_router()
+
+    def enable_router(self):
         self.forward(True)
 
     def counts(self):
@@ -217,6 +228,12 @@ class Routed(Networks):
                 stats=row.get('stats64') or row['stats']
                 result[row['ifname']]={k:stats[k]['bytes'] for k in ('rx','tx')}
         return result
+
+    def pause(self):
+        ip('route','add','blackhole',self.destination('g')+'/32')
+
+    def resume(self):
+        ip('route','del','blackhole',self.destination('g')+'/32')
 
     def first_transfer(self,t):
         phase('ROUTED EXCHANGE')
@@ -231,8 +248,7 @@ class Routed(Networks):
         # A direct link or a hidden shortcut would make the silence check fail.
         phase('ROUTED OUTAGE')
         before=self.counts()
-        dest=self.links['g'][0]+'/32'
-        ip('route','add','blackhole',dest)
+        self.pause()
         try:
             for p in ('a','b'):
                 t.denied(p)
@@ -242,7 +258,7 @@ class Routed(Networks):
             need(t.received=={'a':100000,'b':50000})
         finally:
             self.select('r')
-            ip('route','del','blackhole',dest)
+            self.resume()
         reply('OUTAGE 100000 50000')
         phase('ROUTED RESUME')
         expect('RESUME')
@@ -264,6 +280,134 @@ class Routed(Networks):
                     ip('link','delete',port)
             need([i['ifname'] for i in json.loads(ip('-j','link','show'))]==['lo'])
         super().close()
+
+class HomeNat(Routed):
+    """One disposable IPv4 box. Only its external endpoint is known to clients."""
+    links={**Routed.links,'g':('10.118.0.2','10.118.0.1','10.78.0.1')}
+    external='192.0.2.18'
+    port='41818'
+    installed=False
+
+    def destination(self,target):
+        return self.external if target=='g' else self.links[target][0]
+
+    def box(self,*args,data=None):
+        self.select('r')
+        need(os.stat('/proc/self/ns/net').st_ino!=self.original)
+        need({i['ifname'] for i in json.loads(ip('-j','link','show'))}=={'lo','toa','tob','tog'})
+        need(not ip('route','show','default'))
+        return run('nft',*args,data=data)
+
+    def apply(self,script):
+        self.box('-f','-',data=(script+'\n').encode('ascii'))
+
+    def packets(self,name):
+        entries=json.loads(self.box('-j','list','counter','ip','dp118',name))['nftables']
+        counters=[e['counter'] for e in entries if 'counter' in e]
+        need(len(counters)==1 and counters[0]['name']==name)
+        return counters[0]['packets']
+
+    def setup(self):
+        need(shutil.which('nft',path=ENV['PATH']))
+        super().setup()
+
+    def enable_router(self):
+        phase('NAT ISOLATION')
+        for p in ('a','b'):
+            self.select(p)
+            result=sp.run(['ip','route','get',self.links['g'][0]],env=ENV,timeout=5,
+                          stdout=sp.PIPE,stderr=sp.PIPE)
+            need(result.returncode!=0 and b'Network is unreachable' in result.stderr)
+        self.select('r')
+        ip('addr','add',self.external+'/32','dev','lo')
+        phase('NAT FILTER')
+        self.apply("""
+table ip dp118 {
+    counter blocked_a {}
+    counter blocked_b {}
+    counter other_port {}
+    counter dp_mapped {}
+    counter dp_inbound {}
+    counter dp_outbound {}
+    counter dp_paused {}
+    chain local_in {
+        type filter hook input priority filter; policy drop;
+        iifname "toa" ip daddr 192.0.2.18 udp dport 41818 counter name blocked_a drop
+        iifname "tob" ip daddr 192.0.2.18 udp dport 41818 counter name blocked_b drop
+        ip daddr 192.0.2.18 udp dport 41819 counter name other_port drop
+    }
+    chain preroute118 {
+        type nat hook prerouting priority dstnat; policy accept;
+    }
+    chain gate {
+        type filter hook forward priority -10; policy accept;
+    }
+    chain transit {
+        type filter hook forward priority filter; policy drop;
+        iifname { "toa", "tob" } oifname "tog" ct status dnat ip daddr 10.118.0.2 udp dport 51821 counter name dp_inbound accept
+        iifname "tog" oifname { "toa", "tob" } ct state established ct status dnat ip saddr 10.118.0.2 udp sport 51821 counter name dp_outbound accept
+    }
+}
+""")
+        self.installed=True
+        self.forward(True)
+
+    def closed(self,t):
+        phase('NAT CLOSED')
+        for p in ('a','b'):
+            need(t.phone[p].sendto(os.urandom(16),t.dest)==16)
+        need(not select.select([t.g,*t.phone.values()],[],[],0.7)[0])
+        for p in ('a','b'):
+            need(self.packets('blocked_'+p)>0)
+            self.select(p)
+            # Discard the blocked handshake and its pending test datagram.
+            wg('set','wgdp115','peer',self.keys['g'],'remove')
+            need(not wg('show','wgdp115','peers'))
+        self.select('g')
+        seen=dict(row.split() for row in wg('show','wgdp115','latest-handshakes').splitlines())
+        need(seen=={self.keys[p]:'0' for p in ('a','b')})
+        need(self.packets('dp_inbound')==self.packets('dp_outbound')==0)
+        reply('CLOSED 0 0')
+        expect('MAP')
+        phase('NAT MAPPING')
+        self.apply('add rule ip dp118 preroute118 iifname { "toa", "tob" } ip daddr 192.0.2.18 udp dport 41818 counter name dp_mapped dnat to 10.118.0.2:51821')
+        for p in ('a','b'):
+            self.select(p)
+            self.configure_client()
+            with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as probe:
+                probe.bind((self.links[p][0],0))
+                need(probe.sendto(os.urandom(16),(self.external,41819))==16)
+        time.sleep(.2)
+        need(self.packets('other_port')==2)
+
+    def pause(self):
+        phase('NAT PAUSE')
+        need(self.packets('dp_mapped')>=2 and self.packets('dp_inbound')>0 and self.packets('dp_outbound')>0)
+        for p in ('a','b'):
+            self.select(p)
+            need(wg('show','wgdp115','endpoints').split()==[self.keys['g'],self.external+':'+self.port])
+        # Filtering also stops packets belonging to existing conntrack entries.
+        self.apply('add rule ip dp118 gate counter name dp_paused drop')
+
+    def resume(self):
+        phase('NAT RESUME')
+        need(self.packets('dp_paused')>=6)
+        self.apply('flush chain ip dp118 gate')
+
+    def first_transfer(self,t):
+        self.closed(t)
+        super().first_transfer(t)
+
+    def close(self):
+        try:
+            if self.installed:
+                self.forward(False)
+                self.apply('delete table ip dp118')
+                tables=json.loads(self.box('-j','list','tables'))['nftables']
+                need(all(e.get('table',{}).get('name')!='dp118' for e in tables))
+                self.installed=False
+        finally:
+            super().close()
 
 def expect(command):
     need(sys.stdin.buffer.readline(96)==command.encode('ascii')+b'\n')
@@ -400,8 +544,8 @@ def main():
     os.umask(0o077)
     signal.alarm(100)
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
-    need(sys.argv[1:] in ([],['--routed']))
-    net=Routed() if sys.argv[1:] else Networks()
+    modes={():Networks,('--routed',):Routed,('--nat',):HomeNat}
+    net=modes[tuple(sys.argv[1:])]()
     try:
         net.setup()
         scenario(net)
