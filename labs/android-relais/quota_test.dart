@@ -1,11 +1,75 @@
 import 'dart:convert';
 import 'dart:io';
-import 'package:dataplus_mobile/quota_lab.dart' show checkRelay, dialRelay, relayUrl;
+import 'package:crypto/crypto.dart' show sha256;
+import 'package:dataplus_mobile/quota_lab.dart' show checkRelay, dialRelay, relayUrl, exchangeDiagnostic;
 
 import 'package:dataplus_mobile/quota_blocks.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main(){
+  test('HTTPS with distinct source and destination, both rounds and rejected wrong pin',()async{
+    final dir=await Directory.systemTemp.createTemp('dp-two-addresses-');
+    addTearDown(()=>dir.delete(recursive:true));
+    final crt='${dir.path}/local.crt';
+    final key='${dir.path}/local.key';
+    final result=await Process.run('openssl',['req','-new','-x509','-nodes','-days','1',
+      '-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1','-subj','/CN=DataPlus-Sortie',
+      '-addext','subjectAltName=IP:127.0.0.1','-addext','basicConstraints=critical,CA:FALSE',
+      '-addext','extendedKeyUsage=serverAuth','-keyout',key,'-out',crt]);
+    expect(result.exitCode,0);
+    final pem=await File(crt).readAsLines();
+    final der=base64Decode(pem.where((l)=>!l.startsWith('---')).join());
+    final pin=sha256.convert(der).toString();
+    final ctx=SecurityContext()..useCertificateChain(crt)..usePrivateKey(key);
+    final destination=InternetAddress('127.0.0.1'),source=InternetAddress('127.0.0.2');
+    final token='a'*64;
+    final pub=base64Encode(List.filled(32,1));
+    for(final i in [0,1,2]){
+      final wrong=i==2;
+      final round=i%2;
+      final grant=Grant.parse('KEY $pub $token $round ${wrong?'0'*64:pin}',round);
+      final server=await ServerSocket.bind(destination,0);
+      addTearDown(()=>server.close());
+      final port=server.port;
+      var sawRequest=false;
+      Future<String?> serve()async{
+        final raw=await server.first;
+        expect(raw.remoteAddress.address,source.address);
+        SecureSocket? client;
+        try{
+          final tls=await SecureSocket.secureServer(raw,ctx);
+          client=tls;
+          var text='';
+          await for(final part in tls.timeout(const Duration(seconds:5))){
+            sawRequest=true;
+            text+=ascii.decode(part);
+            if(!text.contains('\r\n\r\n'))continue;
+            final nonce=RegExp('X-Test: ([a-f0-9]{32})').firstMatch(text)!.group(1)!;
+            expect(text,diagnosticRequest(nonce));
+            final body='OK $round $nonce ${'b'*32}';
+            tls.write('HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 70\r\nConnection: close\r\n\r\n$body');
+            await tls.flush();
+            await tls.close();
+            return sha256.convert(ascii.encode(body)).toString();
+          }
+        }on IOException{
+          if(!wrong)rethrow;
+        }finally{if(client!=null){client.destroy();}else{raw.destroy();}}
+        return null;
+      }
+      final pending=serve();
+      final request=exchangeDiagnostic(grant,round,destination,port,source,(_){});
+      if(wrong){
+        await expectLater(request,throwsA(isA<HandshakeException>()));
+        expect(await pending,isNull);
+        expect(sawRequest,isFalse);
+      }else{
+        expect(await request,await pending);
+        expect(sawRequest,isTrue);
+      }
+      await expectLater(exchangeDiagnostic(grant,round,destination,port,destination,(_){}),throwsStateError);
+    }
+  });
   test('Inspect the URI passed by the actual WSS adapter without dialing a host',()async{
     const host='test-one.ngrok-free.dev';
     Future<Uri> capture(String url)async{

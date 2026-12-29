@@ -12,27 +12,42 @@ import 'security/wireguard_key_generator.dart';
 const bridge = MethodChannel('dataplus/usb');
 const labPackage = 'com.dataplus.dataplus_mobile.relais116b';
 const host = '10.78.0.1';
-Future<String> readDiagnostic(Grant grant,int round)async{
+Future<String> readDiagnostic(Grant grant,int round,{required void Function(String) step}) =>
+    exchangeDiagnostic(grant,round,InternetAddress(host),4433,InternetAddress('10.78.0.10'),step);
+
+// Production uses the fixed tunnel tuple. Only loopback pairs are permitted for local tests.
+// Socket.address on an outgoing Dart socket may describe the destination, even
+// with sourceAddress set. The listener checks the actual peer before accepting TLS.
+Future<String> exchangeDiagnostic(Grant grant,int round,InternetAddress endpoint,int port,
+    InternetAddress source,void Function(String) step)async{
+  final tunnel=endpoint.address==host&&port==4433&&source.address=='10.78.0.10';
+  final local=endpoint.address=='127.0.0.1'&&source.address=='127.0.0.2';
+  if(!tunnel&&!local)throw StateError('Interface');
+  step('connexion TCP dans WireGuard');
   final rng=Random.secure();
   final nonce=List.generate(16,(_)=>rng.nextInt(256).toRadixString(16).padLeft(2,'0')).join();
-  final raw=await Socket.connect(InternetAddress(host),4433,sourceAddress:'10.78.0.10',timeout:const Duration(seconds:18));
+  final raw=await Socket.connect(endpoint,port,sourceAddress:source,timeout:const Duration(seconds:18));
   SecureSocket? secured;
   try{
-    if(raw.address.address!='10.78.0.10'||raw.remoteAddress.address!=host)throw StateError('Interface');
-    final socket=await SecureSocket.secure(raw,host:host,context:SecurityContext(withTrustedRoots:false),
+    if(raw.remoteAddress.address!=endpoint.address||raw.remotePort!=port)throw StateError('Destination');
+    step('négociation TLS avec le PC');
+    final socket=await SecureSocket.secure(raw,host:endpoint.address,context:SecurityContext(withTrustedRoots:false),
       onBadCertificate:(cert)=>grant.matches(cert.der)).timeout(const Duration(seconds:15));
     secured=socket;
+    step('certificat du PC');
     final cert=socket.peerCertificate;
     if(cert==null||!grant.matches(cert.der))throw StateError('Gateway');
+    step('envoi du diagnostic');
     socket.write(diagnosticRequest(nonce));
     await socket.flush();
+    step('réponse HTTPS du PC');
     final data=<int>[];
     await for(final chunk in socket.timeout(const Duration(seconds:24))){
       data.addAll(chunk);
       if(data.length>512)throw StateError('Size');
       final text=ascii.decode(data);
       final split=text.indexOf('\r\n\r\n');
-      if(split>=0 && text.length>=split+4+70)return verifyReply(text,nonce,round);
+      if(split>=0 && text.length>=split+4+70){step('vérification de la réponse');return verifyReply(text,nonce,round);}
     }
     throw StateError('Short response');
   }finally{if(secured!=null){secured.destroy();}else{raw.destroy();}}
@@ -165,7 +180,7 @@ class UsbTest extends StatefulWidget {
 }
 
 class _UsbTestState extends State<UsbTest> {
-  String heading='Relais HTTPS · 11.6b';
+  String heading='Relais HTTPS · 11.6b R2';
   String info='Coupe le Wi-Fi, active les données mobiles et débranche le câble. '
     'Attends que le grand QR apparaisse sur le PC avant de lancer la caméra. Compare les repères avant d’accepter. '
     'Le relais passe par ngrok qui voit les adresses IP et le volume. Le test utilise ton forfait mobile. '
@@ -353,7 +368,7 @@ PersistentKeepalive = 0
       failure='HTTPS';
       await Future<void>.delayed(const Duration(milliseconds:700));
       show('Contrôle ${round+1} sur 2','Le PC vérifie sa sortie Internet via le diagnostic de Cloudflare.');
-      final digest=await readDiagnostic(grant,round);
+      final digest=await readDiagnostic(grant,round,step:(value){stage=value;});
       checks++;
       failure='RECU';
       stage='confirmation de réception';
